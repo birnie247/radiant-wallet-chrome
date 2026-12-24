@@ -20,7 +20,10 @@ import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import WebSocket from "ws";
 
-const DIST = resolve("dist");
+// `--dist <dir>` checks another build folder, as in check-csp.mjs.
+const DIST = resolve(
+  process.argv.includes("--dist") ? process.argv[process.argv.indexOf("--dist") + 1] : "dist",
+);
 const DEBUG_PORT = 9341;
 const PASSPHRASE = "extension test passphrase";
 
@@ -238,14 +241,30 @@ const created = await evaluate(`(async () => {
   (btn('create a new wallet') || { click() {} }).click();
   for (let i = 0; i < 60 && !document.querySelector('.seed-word'); i++) await sleep(100);
   if (!document.querySelector('.seed-word')) return 'seed never appeared';
+  // Each cell is its number, then the word.
+  const words = Array.from(document.querySelectorAll('.seed-word'))
+    .map((cell) => cell.lastChild.textContent.trim());
+  window.__words = words;
 
   document.querySelector('input[type=checkbox]').click();
   await sleep(100);
   btn('continue').click();
   await sleep(300);
 
+  // The backup check: three words of the phrase, asked for by position.
+  const fields = Array.from(document.querySelectorAll('.field'));
+  if (fields.length !== 3) return 'backup check asks for ' + fields.length + ' words';
+  for (let i = 0; i < 3; i++) {
+    const field = Array.from(document.querySelectorAll('.field'))[i];
+    const position = Number((field.querySelector('label').textContent.match(/[0-9]+/) || [])[0]);
+    type(field.querySelector('input'), words[position - 1]);
+    await sleep(100);
+  }
+  btn('continue').click();
+  await sleep(300);
+
   const pw = () => Array.from(document.querySelectorAll('input[type=password]'));
-  if (pw().length < 2) return 'passphrase fields missing: ' + pw().length;
+  if (pw().length < 2) return 'passphrase fields missing: ' + pw().length + ' :: ' + document.body.innerText.slice(0, 300);
   // Re-query between keystrokes: React re-renders after the first change and
   // replaces the second input node, so holding a reference types into a detached
   // element and the two passphrases silently never match.
@@ -265,6 +284,8 @@ const created = await evaluate(`(async () => {
   return 'vault never persisted';
 })()`);
 check("wallet created and persisted to chrome.storage", created === "saved", String(created));
+/** The phrase the page generated: later checks need it after a reload. */
+const phrase = (await evaluate(`(window.__words || []).join(' ')`)) ?? "";
 
 // 6. Background watcher: the service worker must be able to stand up an offscreen
 //    document (an MV3 worker cannot hold a WebSocket itself), and that document must
@@ -274,7 +295,7 @@ const started = await evaluate(`(async () => {
   await chrome.storage.local.set({
     'rxd.watch.enabled': '1',
     'rxd.watch.list': JSON.stringify({
-      endpoint: 'wss://electrumx.radiant4people.com:50022',
+      endpoint: 'wss://rxdexplorer.com',
       scripthashes: ['00'.repeat(32), '11'.repeat(32)],
       addresses: ['placeholder'],
       savedAt: Date.now(),
@@ -354,6 +375,128 @@ check(
   afterReload?.mounted === true && recovered && !/create a new wallet/i.test(body),
   `heading="${afterReload?.heading}" body="${body.slice(0, 60).replace(/\n/g, " ")}"`,
 );
+
+// From here on the popup gets no connection: what follows must not depend on a
+// server, and one of the checks is what happens without one.
+await session.send("Page.addScriptToEvaluateOnNewDocument", {
+  source: "window.WebSocket = function () { throw new Error('no network in this check'); };",
+});
+
+/** Reload the popup and wait until `pattern` shows in its text. */
+async function reloadUntil(pattern) {
+  await session.send("Page.reload", { ignoreCache: true });
+  let text = "";
+  for (let i = 0; i < 60; i++) {
+    await sleep(250);
+    text = await evaluate(`document.body.innerText`).catch(() => "");
+    if (pattern.test(text)) break;
+  }
+  return text;
+}
+
+const TYPE = `const type = (el, value) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const btn = (t) => Array.from(document.querySelectorAll('button'))
+    .find((b) => (b.textContent || '').trim().toLowerCase().includes(t));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));`;
+
+// 8. A remembered unlock, and no server to reopen the wallet with: Unlock must
+//    say why, and the remembered unlock must be gone.
+await evaluate(`chrome.storage.session.set({ 'rxd.session.unlocked': {
+  secrets: { mnemonic: ${JSON.stringify(phrase)}, network: 'mainnet', server: '', label: 'Lumen', createdAt: Date.now() },
+  expiresAt: Date.now() + 5 * 60_000,
+} })`);
+const offline = await reloadUntil(/could not reopen your wallet/i);
+const keptSession = await evaluate(
+  `chrome.storage.session.get('rxd.session.unlocked').then((v) => 'rxd.session.unlocked' in v)`,
+);
+check(
+  "a remembered unlock that cannot connect lands on Unlock with the reason",
+  /welcome back/i.test(offline) && /could not reopen your wallet/i.test(offline),
+  offline.slice(0, 120).replace(/\n/g, " "),
+);
+check("and the remembered unlock is dropped", keptSession === false, String(keptSession));
+
+// 9. Wrong passphrases: the wait must outlive the popup. Three are free; the
+//    fourth starts the wait.
+const wrong = await evaluate(`(async () => {
+  ${TYPE}
+  let last = '';
+  for (let i = 0; i < 4; i++) {
+    type(document.querySelector('input[type=password]'), 'not the passphrase ' + i);
+    await sleep(100);
+    btn('unlock').click();
+    for (let j = 0; j < 100; j++) {
+      await sleep(100);
+      last = (document.querySelector('.error') || {}).textContent || '';
+      if (last && !btn('unlocking')) break;
+    }
+  }
+  return last;
+})()`);
+check("a wrong passphrase is refused", /wrong passphrase/i.test(wrong), wrong);
+await reloadUntil(/welcome back/i);
+const waited = await evaluate(`(async () => {
+  ${TYPE}
+  type(document.querySelector('input[type=password]'), ${JSON.stringify(PASSPHRASE)});
+  await sleep(100);
+  btn('unlock').click();
+  for (let j = 0; j < 100; j++) {
+    await sleep(100);
+    const error = (document.querySelector('.error') || {}).textContent || '';
+    if (error) return error;
+  }
+  return 'no answer';
+})()`);
+check(
+  "the wait after wrong passphrases survives closing the popup",
+  /too many wrong passphrases/i.test(waited),
+  waited,
+);
+
+// 10. Delete wallet, from Unlock. Nothing may be left but the toolbar badge's
+//     own counter, which the popup resets every time it opens.
+await evaluate(`(async () => {
+  await chrome.storage.local.set({ 'rxd.display.theme': 'dark' });
+  localStorage.setItem('rxd.display.theme', 'dark');
+  // Something for the delete to remove: step 8 left the session storage empty.
+  await chrome.storage.session.set({ 'rxd.session.unlocked': {
+    secrets: { mnemonic: ${JSON.stringify(phrase)}, network: 'mainnet', server: '', label: 'Lumen', createdAt: Date.now() },
+    expiresAt: Date.now() + 5 * 60_000,
+  } });
+})()`);
+// The theme copy as the next page finds it, before the app has run: the app
+// itself would remove a copy that no longer has a setting behind it.
+await session.send("Page.addScriptToEvaluateOnNewDocument", {
+  source: "window.__themeCopyAtStart = localStorage.getItem('rxd.display.theme');",
+});
+await evaluate(`(async () => {
+  ${TYPE}
+  btn('forgot passphrase').click();
+  await sleep(200);
+  btn('delete wallet').click();
+})()`);
+let afterDelete = "";
+for (let i = 0; i < 60; i++) {
+  await sleep(250);
+  afterDelete = await evaluate(`document.body.innerText`).catch(() => "");
+  if (/create a new wallet/i.test(afterDelete)) break;
+}
+check("deleting the wallet returns to setup", /create a new wallet/i.test(afterDelete), afterDelete.slice(0, 60).replace(/\n/g, " "));
+const left = await evaluate(`(async () => ({
+  local: Object.keys(await chrome.storage.local.get(null)).filter((k) => k !== 'rxd.watch.unseen'),
+  session: Object.keys(await chrome.storage.session.get(null)),
+  theme: window.__themeCopyAtStart,
+  watching: await chrome.offscreen.hasDocument(),
+}))()`);
+check("nothing is left in chrome.storage.local", left.local.length === 0, left.local.join(", "));
+check("nothing is left in chrome.storage.session", left.session.length === 0, left.session.join(", "));
+check("the theme copy is gone", left.theme === null, String(left.theme));
+check("the background watcher has stopped", left.watching === false, String(left.watching));
+
 check("no uncaught exceptions", problems.length === 0, problems.join(" | ").slice(0, 400));
 
 session.ws.close();

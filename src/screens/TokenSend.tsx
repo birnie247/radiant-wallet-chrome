@@ -1,151 +1,172 @@
-import { useState } from "react";
-import { formatRxd, parseRxd, shortId } from "../lib/money";
+import { useRef, useState } from "react";
+import { formatRxd, formatTokenUnits, parseTokenUnits, shortId } from "../lib/money";
 import { explorerTxUrl } from "../lib/explorer";
 import { openExternalUrl } from "../lib/openTab";
-import { confirmWithPassphrase } from "../lib/reauth";
+import { useBack } from "../lib/back";
+import { useSendFlow } from "../lib/useSendFlow";
+import { FEE_TIERS, MIN_FEE_RATE } from "../lib/wallet";
 import {
-  FAST_FEE_RATE,
-  MIN_FEE_RATE,
-  checkAddress,
-} from "../lib/wallet";
-import {
-  FT_DUST_LIMIT,
   estimateTokenSendFee,
   sendFtAmount,
   sendWholeToken,
 } from "../lib/glyphs";
 import TokenIcon from "../components/TokenIcon";
+import RecipientField, { useRecipient } from "../components/RecipientField";
+import { Icon } from "../components/Icon";
+import StepMarker from "../components/StepMarker";
+import RecentRecipients from "../components/RecentRecipients";
+import ChosenRecipient from "../components/ChosenRecipient";
+import { PassphraseField, ReviewButtons, useReviewStep } from "../components/ReviewControls";
 import type { Nav } from "../types";
 import type { TokenBalance } from "../lib/glyphs";
-
-const FEE_TIERS: { label: string; rate: bigint; note: string }[] = [
-  { label: "Standard", rate: MIN_FEE_RATE, note: "~10k photons/byte" },
-  { label: "Fast", rate: 25_000n, note: "~25k photons/byte" },
-  { label: "Priority", rate: FAST_FEE_RATE, note: "~50k photons/byte" },
-];
 
 export default function TokenSend({
   nav,
   token,
+  initialTo,
 }: {
   nav: Nav;
   token: TokenBalance;
+  initialTo?: string;
 }) {
   const { session } = nav;
   const network = session.secrets.network;
   const isNft = token.kind === "nft";
   const name = token.metadata?.name ?? token.metadata?.ticker ?? "<Unnamed glyph>";
 
-  const [to, setTo] = useState("");
+  // A scanned or pasted link's amount is in RXD, which means nothing for a token.
+  const [linkAmountDropped, setLinkAmountDropped] = useState(false);
+  const recipient = useRecipient({
+    lookupsEnabled: nav.nameLookups,
+    initialText: initialTo,
+    onLinkAmount: () => setLinkAmountDropped(true),
+  });
+  /** Change To. The note is about the text that was in it. */
+  function setTo(text: string) {
+    setLinkAmountDropped(false);
+    recipient.setText(text);
+  }
   const [amount, setAmount] = useState("");
   const [feeRate, setFeeRate] = useState<bigint>(MIN_FEE_RATE);
-  const [review, setReview] = useState(false);
-  const [txid, setTxid] = useState("");
-  const [error, setError] = useState("");
-  const [working, setWorking] = useState(false);
-  const [passphrase, setPassphrase] = useState("");
+  const [linkError, setLinkError] = useState("");
+  /** Reviews who is paid: the address as it stood when it opened, and the name it came from. */
+  const flow = useSendFlow<{ address: string; name: string | null }>(nav, recipient, {
+    payment: "transfer",
+    unconfirmed: "Could not confirm this send",
+    maybeSent: "It may still have gone out: Review transfer checks before anything is sent again.",
+  });
+  const { step, reviewing: payee, txid, error, setError, working, checking, settling, backToWho } = flow;
 
-  const trimmedTo = to.trim();
-  const addressCheck = trimmedTo ? checkAddress(trimmedTo) : null;
+  // The form behind "Sent" is done with: Back is Close.
+  useBack(!!txid, () => {
+    nav.openTab("tokens");
+    return true;
+  });
 
   function parseAmountSafe(): bigint | null {
     if (isNft) return token.amount;
     try {
-      return parseRxd(amount);
+      return parseTokenUnits(amount);
     } catch {
       return null;
     }
   }
 
-  /** Flight-check before the review sheet opens. */
+  /** Flight-check before the review opens, and again before anything is signed. */
   function preflight(): { amount: bigint; error: string } {
     const parsed = parseAmountSafe();
     if (!parsed || parsed <= 0n) {
-      return { amount: 0n, error: isNft ? "" : "Enter an amount" };
+      return { amount: 0n, error: isNft ? "You no longer hold this token" : "Enter a whole number of base units" };
     }
     if (!isNft && parsed > token.amount) {
       return {
         amount: parsed,
-        error: `You hold ${formatRxd(token.amount, 8)} of this token`,
-      };
-    }
-    if (!isNft && parsed < FT_DUST_LIMIT) {
-      return {
-        amount: parsed,
-        error: `A Glyph FT output's value IS the amount — the minimum single send is ${FT_DUST_LIMIT.toString()} base units`,
+        error: `You hold ${formatTokenUnits(token.amount)} of this token`,
       };
     }
     return { amount: parsed, error: "" };
   }
+  // The amount can be edited while Review waits: what opens is checked as it then stands.
+  const latestPreflight = useRef(preflight);
+  latestPreflight.current = preflight;
+
+  async function openReview() {
+    const { error: e } = preflight();
+    // A token that is gone may have left with an earlier transfer whose answer was
+    // lost: flow.review asks about that first, and then says what this found.
+    if (e && token.amount > 0n) {
+      setError(e);
+      return;
+    }
+    await flow.review((address, paidName) => {
+      const { error: now } = latestPreflight.current();
+      if (now) throw new Error(now);
+      return { address, name: paidName };
+    });
+  }
 
   async function performSend(secret: string) {
     const { amount: parsed, error: preflightError } = preflight();
+    if (!payee) return;
     if (preflightError) {
       setError(preflightError);
-      setReview(false);
+      flow.closeReview();
       return;
     }
-    setError("");
-    setWorking(true);
-    try {
-      // Send-time re-authentication, identical to an RXD payment: an unlocked
-      // session must not be sufficient to move tokens on its own. The extension
-      // offers the passphrase only — no browser biometric actually unwraps a
-      // locally held key (see reauth.ts).
-      await confirmWithPassphrase(secret, session.secrets);
-    } catch (e) {
-      setError((e as Error).message || "Could not confirm this send");
-      setWorking(false);
-      return;
-    }
-    try {
-      // Both helpers broadcast internally, so there is no second broadcast
-      // step — and no window where a signed toxic transaction sits in memory.
-      const sent =
-        isNft || parsed === token.amount
-          ? await sendWholeToken({
-              client: session.client,
-              scan: session.scan,
-              token,
-              to: trimmedTo,
-              feeRate,
-              network,
-            })
-          : await sendFtAmount({
-              client: session.client,
-              scan: session.scan,
-              token,
-              to: trimmedTo,
-              amount: parsed,
-              feeRate,
-              network,
-            });
-      setTxid(sent.txid);
-      setReview(false);
-      await nav.refresh();
-    } catch (e) {
-      setError((e as Error).message);
-      setReview(false);
-    } finally {
-      setWorking(false);
-    }
+    await flow.confirm(secret, async (beforeBroadcast) => {
+      try {
+        // Both helpers broadcast internally, so there is no second broadcast
+        // step — and no window where a signed toxic transaction sits in memory.
+        const sent =
+          isNft || parsed === token.amount
+            ? await sendWholeToken({
+                client: session.client,
+                scan: session.scan,
+                token,
+                to: payee.address,
+                feeRate,
+                network,
+                beforeBroadcast,
+              })
+            : await sendFtAmount({
+                client: session.client,
+                scan: session.scan,
+                token,
+                to: payee.address,
+                amount: parsed,
+                feeRate,
+                network,
+                beforeBroadcast,
+              });
+        return sent.txid;
+      } catch (e) {
+        // Nothing signed is kept to send again: another try starts from the form.
+        flow.closeReview();
+        throw e;
+      }
+    });
   }
 
   function useMax() {
     if (isNft) return;
-    setAmount(formatRxd(token.amount, 8).replace(/,/g, ""));
+    setAmount(token.amount.toString());
   }
+
   if (txid) {
     return (
       <div className="app">
         <div className="topbar">
-          <button className="icon-btn" onClick={() => nav.go("tokens")}>
-            ×
+          <button className="icon-btn" aria-label="Close" onClick={() => nav.openTab("tokens")}>
+            <Icon name="close" />
           </button>
           <h1>Sent</h1>
         </div>
         <div className="content">
-          <div className="success-box">Token transaction broadcast.</div>
+          <div className="success-box">
+            {flow.recovered
+              ? "Your earlier transfer did go out. Nothing new was sent."
+              : "Token transaction broadcast."}
+          </div>
           <div className="card">
             <div className="balance-label">Transaction ID</div>
             <div className="address-box" style={{ textAlign: "left" }}>
@@ -157,17 +178,19 @@ export default function TokenSend({
               className="btn"
               onClick={() => {
                 const url = explorerTxUrl(txid);
-                if (url) void openExternalUrl(url).catch(() => undefined);
+                setLinkError("");
+                if (url) void openExternalUrl(url).catch((e) => setLinkError((e as Error).message));
               }}
             >
-              View on explorer ↗
+              View on explorer <Icon name="external" size={16} />
             </button>
           )}
+          {linkError && <div className="error">{linkError}</div>}
           <div className="hint">
             The output carrying {name} is now owned by the recipient. Your
             balance updates on the next refresh.
           </div>
-          <button className="btn primary" onClick={() => nav.go("home")}>
+          <button className="btn primary" onClick={() => nav.openTab("home")}>
             Done
           </button>
         </div>
@@ -183,29 +206,83 @@ export default function TokenSend({
     feeRate,
   );
 
+  if (payee) {
+    return (
+      <TokenReviewStep
+        token={token}
+        name={name}
+        payee={payee}
+        amount={pre.amount}
+        estFee={estFee}
+        working={working}
+        error={error}
+        onCancel={flow.cancelReview}
+        onConfirm={(passphrase) => void performSend(passphrase)}
+      />
+    );
+  }
+
+  // Which token is being sent, on both steps of the form.
+  const tokenCard = (
+    <div className="card tight">
+      <div className="row" style={{ paddingTop: 0 }}>
+        <TokenIcon token={token} size={36} />
+        <div className="grow">
+          <div className="title">{name}</div>
+          <div className="sub">
+            {isNft
+              ? `Whole token · ${formatRxd(token.lockedPhotons, 8)} RXD inside`
+              : `You hold ${formatTokenUnits(token.amount)}`}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
+  if (step === "who") {
+    return (
+      <div className="app">
+        <div className="topbar">
+          <button className="icon-btn" aria-label="Back" onClick={nav.back}>
+            <Icon name="back" />
+          </button>
+          <h1>Send token</h1>
+        </div>
+
+        <div className="content send-step">
+          <StepMarker step={1} />
+          {tokenCard}
+          <RecipientField control={{ ...recipient, setText: setTo }} />
+          {linkAmountDropped && (
+            <div className="hint">The amount in that link is in RXD and was not used.</div>
+          )}
+
+          {error && <div className="error">{error}</div>}
+
+          <RecentRecipients history={nav.history} onPick={setTo} />
+
+          <div className="spacer" />
+          <button className="btn primary" disabled={!recipient.address} onClick={flow.toAmount}>
+            Next
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="app">
       <div className="topbar">
-        <button className="icon-btn" onClick={() => nav.go("tokens")}>
-          ←
+        <button className="icon-btn" aria-label="Back" onClick={backToWho}>
+          <Icon name="back" />
         </button>
         <h1>Send token</h1>
       </div>
 
-      <div className="content">
-        <div className="card tight">
-          <div className="row" style={{ paddingTop: 0 }}>
-            <TokenIcon token={token} size={36} />
-            <div className="grow">
-              <div className="title">{name}</div>
-              <div className="sub">
-                {isNft
-                  ? `Whole token · ${formatRxd(token.lockedPhotons, 8)} RXD inside`
-                  : `You hold ${formatRxd(token.amount, 8)}`}
-              </div>
-            </div>
-          </div>
-        </div>
+      <div className="content send-step">
+        <StepMarker step={2} />
+        {tokenCard}
+        <ChosenRecipient control={recipient} onChange={backToWho} />
 
         {!isNft && (
           <div className="field">
@@ -213,8 +290,8 @@ export default function TokenSend({
             <input
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
-              placeholder="0.00000000"
-              inputMode="decimal"
+              placeholder="0"
+              inputMode="numeric"
               autoCorrect="off"
             />
             <div
@@ -224,32 +301,13 @@ export default function TokenSend({
                 alignItems: "center",
               }}
             >
-              <div className="hint">
-                Minimum {FT_DUST_LIMIT.toString()} units per send
-              </div>
+              <div className="hint">Whole base units</div>
               <button className="btn small ghost" onClick={useMax}>
                 Max
               </button>
             </div>
           </div>
         )}
-
-        <div className="field">
-          <label>To</label>
-          <input
-            className="mono"
-            value={to}
-            onChange={(e) => setTo(e.target.value)}
-            placeholder="Radiant address (starts with 1)"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-          />
-          {addressCheck && !addressCheck.ok && (
-            <div className="error">{addressCheck.error}</div>
-          )}
-          {addressCheck?.ok && <div className="hint">Address looks valid ✓</div>}
-        </div>
 
         <div className="field">
           <label>Network fee</label>
@@ -272,109 +330,114 @@ export default function TokenSend({
           </div>
         </div>
 
-        {error && !review && <div className="error">{error}</div>}
+        {error && <div className="error">{error}</div>}
 
         <div className="spacer" />
+        {settling && <div className="hint center">Checking your last transfer…</div>}
         <button
           className="btn primary"
-          disabled={!addressCheck?.ok || working || (!isNft && !amount)}
-          onClick={() => {
-            const { error: e } = preflight();
-            if (e) {
-              setError(e);
-              return;
-            }
-            setError("");
-            setReview(true);
-          }}
+          disabled={!recipient.address || working || settling || checking || (!isNft && !amount)}
+          onClick={() => void openReview()}
         >
-          Review transfer
+          {checking ? "Checking the name…" : "Review transfer"}
         </button>
       </div>
-      {review && (
-        <div className="sheet-backdrop" onClick={() => setReview(false)}>
-          <div className="sheet" onClick={(e) => e.stopPropagation()}>
-            <div style={{ fontWeight: 700, fontSize: 17 }}>
-              Confirm token transfer
+    </div>
+  );
+}
+
+function TokenReviewStep({
+  token,
+  name,
+  payee,
+  amount,
+  estFee,
+  working,
+  error,
+  onCancel,
+  onConfirm,
+}: {
+  token: TokenBalance;
+  name: string;
+  payee: { address: string; name: string | null };
+  amount: bigint;
+  estFee: bigint | null;
+  working: boolean;
+  error: string;
+  onCancel: () => void;
+  onConfirm: (passphrase: string) => void;
+}) {
+  const isNft = token.kind === "nft";
+  const control = useReviewStep(working, onCancel, onConfirm);
+
+  return (
+    <div className="app">
+      <div className="topbar">
+        {/* Not while confirming: leaving would not stop the transfer, which still goes out. */}
+        <button className="icon-btn" aria-label="Back" onClick={onCancel} disabled={working}>
+          <Icon name="back" />
+        </button>
+        <h1>Confirm token transfer</h1>
+      </div>
+
+      <div className="content">
+        <StepMarker step={3} />
+        <div className="card tight">
+          <div className="row" style={{ paddingTop: 0 }}>
+            <TokenIcon token={token} size={32} />
+            <div className="grow">
+              <div className="title">{name}</div>
+              <div className="sub">{shortId(token.refDisplay, 14, 8)}</div>
             </div>
-
-            <div className="card tight" style={{ background: "var(--bg)" }}>
-              <div className="row" style={{ paddingTop: 0 }}>
-                <TokenIcon token={token} size={32} />
-                <div className="grow">
-                  <div className="title">{name}</div>
-                  <div className="sub">{shortId(token.refDisplay, 14, 8)}</div>
-                </div>
-                <div className="value">
-                  {isNft ? "1 whole token" : formatRxd(pre.amount, 8)}
-                </div>
+            <div className="value">
+              {isNft ? "1 whole token" : `${formatTokenUnits(amount)} units`}
+            </div>
+          </div>
+          <div className="row">
+            <div className="grow">
+              <div className="title">To</div>
+              {payee.name && <div className="sub">{payee.name}</div>}
+              <div className="sub whole">{payee.address}</div>
+            </div>
+          </div>
+          {isNft && token.lockedPhotons > 0n && (
+            <div className="row">
+              <div className="grow">
+                <div className="title">RXD inside the token</div>
+                <div className="sub whole">Goes to the recipient with it</div>
               </div>
-              <div className="row">
-                <div className="grow">
-                  <div className="title">To</div>
-                  <div className="sub">{shortId(trimmedTo, 14, 10)}</div>
-                </div>
-              </div>
-              <div className="row">
-                <div className="grow">
-                  <div className="title">Est. network fee</div>
-                  <div className="sub">
-                    {estFee === null
-                      ? "unavailable — check fee balance"
-                      : pre.amount === token.amount
-                        ? "whole-balance send"
-                        : "partial send"}
-                  </div>
-                </div>
-                <div className="value">
-                  {estFee === null ? "—" : `≈ ${formatRxd(estFee, 8)} RXD`}
-                </div>
+              <div className="value money">{formatRxd(token.lockedPhotons, 8)} RXD</div>
+            </div>
+          )}
+          <div className="row">
+            <div className="grow">
+              <div className="title">Est. network fee</div>
+              <div className="sub">
+                {estFee === null
+                  ? "unavailable — check fee balance"
+                  : amount === token.amount
+                    ? "whole-balance send"
+                    : "partial send"}
               </div>
             </div>
-
-            {error && <div className="error">{error}</div>}
-
-            <div className="field">
-              <label>Confirm passphrase</label>
-              <input
-                type="password"
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-                placeholder="Re-enter to authorise this transfer"
-                autoCapitalize="none"
-                autoCorrect="off"
-                disabled={working}
-              />
-              <div className="hint">
-                Required even though the wallet is unlocked — this is what stops
-                a hijacked session from moving tokens on your behalf.
-              </div>
-            </div>
-
-            <div className="hint">
-              Signed on this device. A broadcast token transfer cannot be
-              undone — the recipient becomes the owner immediately.
-            </div>
-
-            <div className="btn-row">
-              <button
-                className="btn ghost"
-                onClick={() => setReview(false)}
-                disabled={working}
-              >
-                Cancel
-              </button>
-              <button
-                className="btn primary"
-                onClick={() => void performSend(passphrase)}
-                disabled={working || passphrase.length === 0}
-              >
-                {working ? "Sending…" : "Confirm & send"}
-              </button>
+            <div className={estFee === null ? "value" : "value money"}>
+              {estFee === null ? "—" : `≈ ${formatRxd(estFee, 8)} RXD`}
             </div>
           </div>
         </div>
-      )}
+
+        {error && <div className="error">{error}</div>}
+
+        <div className="spacer" />
+        <PassphraseField control={control} placeholder="Re-enter to authorise this transfer" />
+
+        <div className="hint">
+          Signed on this device. A broadcast token transfer cannot be
+          undone — the recipient becomes the owner immediately.
+        </div>
+
+        <ReviewButtons control={control} />
+      </div>
     </div>
   );
 }

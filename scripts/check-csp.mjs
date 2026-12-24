@@ -9,8 +9,9 @@
  * assumption that should be measured rather than reasoned about — a failure here
  * would be invisible until a real user opened the popup.
  *
- * So: serve dist/ with a CSP matching MV3, drive a real Chrome over the DevTools
- * protocol, create a wallet through the UI, and assert that
+ * So: serve dist/ with the policy the manifest declares for extension pages,
+ * drive a real Chrome over the DevTools protocol, create a wallet through the
+ * UI, and assert that
  *
  *   • the app mounted at all,
  *   • no CSP violation or uncaught exception was logged,
@@ -32,10 +33,6 @@ const DIST = process.argv.includes("--dist")
 const PORT = 4190;
 const DEBUG_PORT = 9339;
 
-/** Mirrors MV3's default extension-page policy (plus explicit style/img/font). */
-const CSP =
-  "script-src 'self'; object-src 'self'; img-src 'self' data:; " +
-  "font-src 'self' data:; style-src 'self' 'unsafe-inline'";
 
 const CHROME_CANDIDATES = [
   // CI sets this (Linux runners do not use the Windows paths below).
@@ -67,6 +64,14 @@ if (!existsSync(join(DIST, "popup.html"))) {
   process.exit(1);
 }
 
+/** The policy Chrome will apply to the popup: the one in the built manifest. */
+const CSP = JSON.parse(readFileSync(join(DIST, "manifest.json"), "utf8"))
+  .content_security_policy?.extension_pages;
+if (!CSP) {
+  console.error("✗ the manifest declares no content_security_policy.extension_pages");
+  process.exit(1);
+}
+
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://localhost:${PORT}`);
   const rel = url.pathname === "/" ? "/popup.html" : url.pathname;
@@ -83,7 +88,7 @@ const server = createServer((req, res) => {
 });
 
 await new Promise((resolve) => server.listen(PORT, "127.0.0.1", resolve));
-console.log(`serving ${DIST}/ with MV3-style CSP on :${PORT}`);
+console.log(`serving ${DIST}/ with the manifest's policy on :${PORT}`);
 
 const profile = mkdtempSync(join(tmpdir(), "rxd-ext-csp-"));
 const proc = spawn(
@@ -202,12 +207,13 @@ function check(name, ok, detail = "") {
   console.log(`  ${ok ? "OK  " : "FAIL"} ${name}${detail ? `  ${detail}` : ""}`);
 }
 
-// 1. Did the app mount? boot-guard.ts renders .boot-error when it did not.
+// 1. Did the app mount? public/startup.js writes its report into #root when it
+//    did not.
 const mounted = await evaluate(`!!document.querySelector('#root .app')`).catch(
   () => false,
 );
 const bootError = await evaluate(
-  `(document.querySelector('.boot-error') || {}).textContent || ''`,
+  `/failed to start/i.test(document.body.innerText) ? document.body.innerText : ''`,
 ).catch(() => "");
 check("popup mounted under MV3 CSP", mounted === true, String(bootError).slice(0, 300));
 
@@ -276,9 +282,32 @@ check(
   `${layout?.bodyWidth}x${layout?.bodyHeight}`,
 );
 
+// 3b. public/startup.js is an external classic script in the head: it must run
+//     under the policy and set the theme before the app does.
+await evaluate(`localStorage.setItem('rxd.display.theme', 'light')`);
+await send("Page.addScriptToEvaluateOnNewDocument", {
+  // What startup.js left on <html>, read when parsing ends: before the app's
+  // module scripts run, which put the stored setting there themselves.
+  source:
+    "document.addEventListener('readystatechange', () => { if (document.readyState === 'interactive') window.__themeAtParse = document.documentElement.getAttribute('data-theme'); });",
+});
+await send("Page.reload", { ignoreCache: true });
+await sleep(1500);
+const themeAtParse = await evaluate(`window.__themeAtParse`).catch(() => undefined);
+check("theme script runs under the policy", themeAtParse === "light", String(themeAtParse));
+
+// 3c. The start-up report is for a start that failed. Once the app is up, an
+//     error must not replace the wallet with it.
+await evaluate(`setTimeout(() => Promise.reject(new Error('late failure')), 0); true`);
+await sleep(400);
+const afterLate = await evaluate(
+  `({ app: !!document.querySelector('#root .app'), report: /failed to start/i.test(document.body.innerText) })`,
+);
+check("a later unhandled error leaves the app on screen", afterLate?.app === true && afterLate?.report === false, JSON.stringify(afterLate));
+
 // 4. Nothing that looks like a CSP refusal. The browser's automatic
 //    /favicon.ico request 404s against any static server; it is not an app fault.
-const appProblems = problems.filter((p) => !/favicon\.ico/.test(p));
+const appProblems = problems.filter((p) => !/favicon\.ico|late failure/.test(p));
 const ignored = problems.filter((p) => /favicon\.ico/.test(p));
 if (ignored.length > 0) {
   console.log(`       (ignored ${ignored.length} browser favicon request)`);

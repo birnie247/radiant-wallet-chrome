@@ -1,44 +1,60 @@
 /* ============================================================
    Radiant Wallet — design system
 
-   Tokens are lifted from https://radiantblockchain.org/assets/css/style.css
-   so the app reads as the same product:
-     • true-black canvas (--color-bg: hsl(0,0%,0%))
-     • cyan brand colour (--color-primary: hsl(195,100%,44%) = #00A8E0)
+   The Beam look, from the 2.0 design in docs/superpowers/specs:
+     • true-black canvas
+     • cyan (--accent, --link) for actions and "verified"
+     • cream, or amber ink in the light theme (--money), for amounts of money
+       and nothing else
      • Inter (variable) as the primary typeface
      • a 4px-based radius scale and hairline borders, not big soft cards
-     • the --color-contrast-* text ladder for hierarchy
+   scripts/ui-check.ts reads the :root blocks below and checks their contrast,
+   so the colours it pairs are written #rrggbb or hsl().
    ============================================================ */
 
 :root {
-  /* Surface ladder — site --color-bg family */
-  --bg: hsl(0, 0%, 0%);
+  color-scheme: dark;
+
+  /* Surface ladder: ground, panel, then raised */
+  --bg: #000000;
   --bg-darker: hsl(204, 15%, 6%);
-  --bg-elev: hsl(203, 18%, 9%);
+  --bg-elev: #0c1114;
   --bg-elev-2: hsl(203, 18%, 17%);
   --bg-elev-3: hsl(204, 15%, 20%);
 
-  /* Hairlines — site --color-contrast-lower */
-  --line: hsl(208, 12%, 24%);
-  --line-soft: hsla(208, 12%, 30%, 0.55);
+  /* Hairlines: the border of a control, and the quieter line between rows */
+  --line: #2c343a;
+  --line-soft: #1c2226;
 
-  /* Text ladder — site --color-contrast-* */
-  --text: hsl(240, 100%, 99%);
-  --text-body: hsl(223, 8%, 82%);
-  --text-dim: hsl(213, 5%, 56%);
-  --text-faint: hsl(208, 6%, 40%);
+  /* Text ladder: text, second text, quiet text */
+  --text: #fcfcff;
+  --text-body: #cdd1d7;
+  --text-dim: #a9afb6;
+  --text-faint: #a9afb6;
 
-  /* Brand — site --color-primary / accent */
-  --accent: hsl(195, 100%, 44%);
+  /* Actions. --accent is a ground with --accent-ink on it; --link is cyan text
+     and the "verified" icon. */
+  --accent: #00a8e0;
   --accent-light: hsl(195, 100%, 56%);
-  --accent-dark: hsl(195, 100%, 38%);
-  --accent-ink: hsl(203, 100%, 7%);
+  --accent-dark: #0091c2;
+  --accent-ink: #021a24;
+  --link: #30c0f0;
+
+  /* Amounts of money */
+  --money: #f0f0c0;
+
+  --warn: #e8b14a;
+  --warn-line: #5c4a1e;
+
+  /* The line of light: a to b to a when lit */
+  --beam-a: #30c0f0;
+  --beam-b: #f0f0c0;
+  --beam-off: #4a5258;
 
   /* Translucent tints (avoid color-mix for older WebViews) */
   --accent-08: hsla(195, 100%, 44%, 0.08);
   --accent-14: hsla(195, 100%, 44%, 0.14);
   --accent-25: hsla(195, 100%, 44%, 0.25);
-  --accent-35: hsla(195, 100%, 44%, 0.35);
 
   --danger: hsl(0, 78%, 62%);
   --danger-05: hsla(0, 78%, 62%, 0.05);
@@ -52,8 +68,16 @@
   --success-35: hsla(150, 60%, 45%, 0.35);
 
   --scrim: hsla(0, 0%, 0%, 0.72);
-  /* Site --color-contrast-lowest, used as the default button fill */
-  --btn-bg: hsl(240, 1%, 10%);
+  /* The default button fill */
+  --btn-bg: #11181c;
+
+  /* Type scale */
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 15px;
+  --text-lg: 17px;
+  --text-xl: 20px;
+  --text-hero: 52px;
 
   /* Geometry — the site multiplies a 0.25em (4px) base radius */
   --radius: 6px;
@@ -69,31 +93,85 @@
     0 0.9px 1.5px rgba(0, 0, 0, 0.05), 0 3.5px 6px rgba(0, 0, 0, 0.1);
 }
 
-/* Light theme, mirroring the site's own light token set. */
+/* Light theme: the same roles. Written twice, as one rule cannot be both inside
+   and outside a media query: for a phone set to light, unless Dark was chosen in
+   Settings, and for Light chosen there. ui-check.ts compares the two. */
 @media (prefers-color-scheme: light) {
-  :root {
-    --bg: hsl(0, 0%, 100%);
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+
+    --bg: #f4f7f8;
     --bg-darker: hsl(240, 4%, 97%);
-    --bg-elev: hsl(240, 4%, 97%);
+    --bg-elev: #ffffff;
     --bg-elev-2: hsl(240, 4%, 93%);
     --bg-elev-3: hsl(240, 4%, 89%);
 
-    --line: hsl(240, 4%, 87%);
-    --line-soft: hsla(240, 4%, 70%, 0.5);
+    --line: #c3cfd5;
+    --line-soft: #dbe3e7;
 
-    --text: hsl(240, 6%, 10%);
-    --text-body: hsl(240, 4%, 22%);
-    --text-dim: hsl(208, 6%, 42%);
-    --text-faint: hsl(213, 5%, 55%);
+    --text: #0b1a20;
+    --text-body: #33434c;
+    --text-dim: #50606a;
+    --text-faint: #50606a;
 
-    /* Text ON cyan stays dark in both themes — white on #00A8E0 is unreadable. */
-    --accent-ink: hsl(203, 100%, 8%);
+    /* A deeper cyan, so the text on it can be white. */
+    --accent: #007aa3;
+    --accent-dark: #006384;
+    --accent-ink: #ffffff;
+    --link: #006f96;
+
+    --money: #6b4a00;
+
+    --warn: #a65f00;
+    --warn-line: #dcc08a;
+
+    --beam-a: #0090c0;
+    --beam-b: #d39a00;
+    --beam-off: #8d999f;
 
     --danger: hsl(0, 70%, 45%);
-    --success: hsl(150, 60%, 32%);
+    --success: hsl(150, 60%, 28%);
     --scrim: hsla(240, 6%, 10%, 0.55);
-    --btn-bg: hsl(240, 4%, 90%);
+    --btn-bg: #ffffff;
   }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f4f7f8;
+  --bg-darker: hsl(240, 4%, 97%);
+  --bg-elev: #ffffff;
+  --bg-elev-2: hsl(240, 4%, 93%);
+  --bg-elev-3: hsl(240, 4%, 89%);
+
+  --line: #c3cfd5;
+  --line-soft: #dbe3e7;
+
+  --text: #0b1a20;
+  --text-body: #33434c;
+  --text-dim: #50606a;
+  --text-faint: #50606a;
+
+  /* A deeper cyan, so the text on it can be white. */
+  --accent: #007aa3;
+  --accent-dark: #006384;
+  --accent-ink: #ffffff;
+  --link: #006f96;
+
+  --money: #6b4a00;
+
+  --warn: #a65f00;
+  --warn-line: #dcc08a;
+
+  --beam-a: #0090c0;
+  --beam-b: #d39a00;
+  --beam-off: #8d999f;
+
+  --danger: hsl(0, 70%, 45%);
+  --success: hsl(150, 60%, 28%);
+  --scrim: hsla(240, 6%, 10%, 0.55);
+  --btn-bg: #ffffff;
 }
 
 * {
@@ -112,10 +190,21 @@ body {
   background: var(--bg);
   color: var(--text);
   font-family: var(--font);
-  font-size: 15px;
+  font-size: var(--text-md);
   line-height: 1.45;
   overscroll-behavior-y: none;
   -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+
+/* A drawn icon, sitting on the line of the words beside it. */
+.icon {
+  flex: 0 0 auto;
+  vertical-align: -0.2em;
 }
 
 /* ---------------- app shell ---------------- */
@@ -123,10 +212,7 @@ body {
 .app {
   display: flex;
   flex-direction: column;
-  /* Exactly the viewport, never taller: the shell is a fixed 600px window and
-     `.content` does the scrolling. With `min-height` the shell grew to the full
-     height of the activity list and the excess was clipped by the body. */
-  height: 100%;
+  min-height: 100%;
   max-width: 520px;
   margin: 0 auto;
   padding: calc(env(safe-area-inset-top, 0px) + 12px) 16px
@@ -142,18 +228,17 @@ body {
 }
 
 .topbar h1 {
-  font-size: 17px;
+  font-size: var(--text-lg);
   font-weight: 650;
   margin: 0;
   flex: 1;
   letter-spacing: 0.2px;
 }
 
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: 1;
+.topbar .testnet {
+  margin-left: 4px;
+  color: var(--warn);
+  font-size: var(--text-sm);
 }
 
 .brand-mark {
@@ -180,26 +265,20 @@ body {
 }
 
 @media (prefers-color-scheme: light) {
-  .brand-mark img.brand-mark-colour {
+  :root:not([data-theme="dark"]) .brand-mark img.brand-mark-colour {
     display: none;
   }
-  .brand-mark img.brand-mark-mono {
+  :root:not([data-theme="dark"]) .brand-mark img.brand-mark-mono {
     display: block;
   }
 }
 
-.brand-name {
-  font-weight: 700;
-  letter-spacing: 0.3px;
+:root[data-theme="light"] .brand-mark img.brand-mark-colour {
+  display: none;
 }
 
-.brand-name small {
+:root[data-theme="light"] .brand-mark img.brand-mark-mono {
   display: block;
-  font-weight: 500;
-  font-size: 11px;
-  color: var(--text-faint);
-  letter-spacing: 0.6px;
-  text-transform: uppercase;
 }
 
 .icon-btn {
@@ -208,65 +287,75 @@ body {
   background: var(--bg-elev);
   color: var(--text-dim);
   border-radius: var(--radius-sm);
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
   display: grid;
   place-items: center;
-  font-size: 17px;
   cursor: pointer;
   transition: color 0.15s, border-color 0.15s;
 }
 
-.icon-btn:active {
+.icon-btn:active:not(:disabled) {
   color: var(--accent);
   border-color: var(--accent-dark);
 }
 
-/*
- * The list area is the only part of the popup that may overflow, so it is the
- * part that scrolls. Both declarations below are load-bearing:
- *   • `min-height: 0` — a flex child refuses to shrink below its content height
- *     by default, so without this `.content` stays as tall as the whole activity
- *     list and nothing inside it can overflow.
- *   • `overflow-y: auto` — `body { overflow: hidden }` (see the popup sizing
- *     block at the bottom of this file) otherwise clips the overflow away
- *     instead of exposing it. That is what cut off recent activity and hid
- *     "Funds by address" entirely.
- */
 .content {
   flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: var(--gap);
   padding-bottom: 8px;
-  /* Thin, tinted scrollbar: visible enough to show there is more below,
-     quiet enough not to shout on a 400px-wide surface. */
-  scrollbar-width: thin;
-  scrollbar-color: var(--line) transparent;
 }
 
-/* Chromium supports `scrollbar-width` from 121; older builds fall through to
-   these, which give the same hairline look. */
-.content::-webkit-scrollbar {
-  width: 8px;
+/* ---------------- bottom bar ---------------- */
+
+.screen {
+  --bar: 68px;
+  height: 100%;
 }
 
-.content::-webkit-scrollbar-track {
-  background: transparent;
+/* The last row of a screen ends above the bar. */
+.screen.with-bar .app {
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--bar) + 16px);
 }
 
-.content::-webkit-scrollbar-thumb {
-  background-color: var(--line);
-  border: 2px solid transparent;
-  border-radius: 8px;
-  background-clip: content-box;
+.tabbar {
+  position: fixed;
+  inset: auto 0 0;
+  z-index: 40; /* under a sheet's backdrop */
+  display: flex;
+  align-items: center;
+  box-sizing: content-box;
+  height: var(--bar);
+  /* As wide as .app; the ground runs across. */
+  padding: 0 max(8px, calc(50% - 260px)) env(safe-area-inset-bottom, 0px);
+  background: var(--bg);
+  border-top: 1px solid var(--line-soft);
 }
 
-.content::-webkit-scrollbar-thumb:hover {
-  background-color: var(--bg-elev-3);
+.tab {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.tab[aria-current] {
+  color: var(--text);
+  font-weight: 600;
 }
 
 /* ---------------- cards ---------------- */
@@ -282,20 +371,166 @@ body {
   padding: 14px;
 }
 
+/* As wide as the screen, on the line of light. */
 .balance-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin: 0 -16px;
+  padding: 0 16px;
+  text-align: center;
+}
+
+.balance-card.verified {
   background: radial-gradient(
-      130% 120% at 15% 0%,
-      var(--accent-14),
-      transparent 62%
-    ),
-    var(--bg-elev);
+    70% 60% at 50% 100%,
+    var(--accent-25),
+    transparent
+  );
+}
+
+/* Hides and shows the amounts. */
+.balance-toggle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 100%;
+  padding: 12px 0 4px;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.balance-toggle .balance-label {
+  font-size: var(--text-sm);
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+/* The line of light, and its words under it. */
+.beam {
+  align-self: stretch;
+  height: 2px;
+  margin: 16px -16px 0;
+  background: var(--beam-off);
+  --beam-glow: var(--beam-off);
+}
+
+.beam.checking {
+  opacity: 0.5;
+}
+
+.beam.verified {
+  background: linear-gradient(
+    90deg,
+    var(--beam-a),
+    var(--beam-b),
+    var(--beam-a)
+  );
+  box-shadow: 0 0 14px var(--accent);
+  --beam-glow: var(--accent);
+}
+
+/* Once, when a payment lands: the only motion the look adds. */
+.beam.pulse {
+  animation: beam-pulse 0.8s ease-out;
+}
+
+@keyframes beam-pulse {
+  30% {
+    filter: brightness(1.4);
+    box-shadow: 0 0 26px 4px var(--beam-glow);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .beam.pulse {
+    animation: none;
+  }
+}
+
+.beam-words {
+  align-self: center;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  margin: -8px 0;
+  padding: 0 12px;
+  border: none;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.beam-words.checking,
+.beam-words .icon:last-child {
+  color: var(--text-dim);
+}
+
+.beam-words.verified .icon:first-child,
+.proof-title.verified .icon {
+  color: var(--link);
+}
+
+.beam-words.off .icon:first-child,
+.proof-title.off .icon {
+  color: var(--warn);
+}
+
+.proof-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--text-lg);
+  font-weight: 700;
+}
+
+.proof-sentence {
+  color: var(--text-body);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.proof-rows {
+  margin: 0;
+  padding: 0 14px;
   border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  padding: 22px 20px;
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-size: var(--text-sm);
+}
+
+.proof-rows > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+}
+
+.proof-rows > div + div {
+  border-top: 1px solid var(--line-soft);
+}
+
+.proof-rows dt {
+  flex: 0 0 auto;
+  color: var(--text-dim);
+}
+
+.proof-rows dd {
+  margin: 0;
+  font-weight: 600;
+  text-align: right;
+  overflow-wrap: anywhere;
 }
 
 .balance-label {
-  font-size: 12px;
+  font-size: var(--text-xs);
   text-transform: uppercase;
   letter-spacing: 1.2px;
   color: var(--text-faint);
@@ -303,27 +538,35 @@ body {
 }
 
 .balance-amount {
-  font-size: 38px;
+  font-size: var(--text-hero);
   font-weight: 700;
   letter-spacing: -0.5px;
   line-height: 1.1;
+  color: var(--money);
   font-variant-numeric: tabular-nums;
 }
 
+/* Millions and up would not fit a phone's width at the full size. */
+.balance-amount.long {
+  font-size: calc(var(--text-hero) * 0.7);
+}
+
 .balance-amount .unit {
-  font-size: 17px;
+  font-size: var(--text-lg);
   font-weight: 600;
-  color: var(--accent);
+  color: var(--text);
   margin-left: 8px;
   letter-spacing: 0.5px;
 }
 
 .balance-sub {
   margin-top: 10px;
-  font-size: 13px;
+  font-size: var(--text-sm);
   color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
   display: flex;
   flex-wrap: wrap;
+  justify-content: center;
   gap: 6px 14px;
 }
 
@@ -331,7 +574,7 @@ body {
    so this is deliberately quieter than the balance itself. */
 .balance-fiat {
   margin-top: 4px;
-  font-size: 15px;
+  font-size: var(--text-md);
   font-weight: 600;
   color: var(--text-body);
   font-variant-numeric: tabular-nums;
@@ -339,11 +582,41 @@ body {
 
 .balance-fiat-note {
   margin-left: 8px;
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 500;
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--text-faint);
+}
+
+/* The wallet's own .rxd names: counted on Home, listed on Receive, where a
+   63 character name wraps. */
+.name-line {
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 12px 0;
+  border: none;
+  background: none;
+  color: var(--link);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.own-name,
+.held-name {
+  overflow-wrap: anywhere;
+}
+
+.own-name .btn {
+  flex-shrink: 0;
+}
+
+.own-name > * + * {
+  margin-top: 8px;
 }
 
 /* ---------------- buttons ---------------- */
@@ -355,7 +628,7 @@ body {
   color: var(--text);
   border-radius: var(--radius-sm);
   padding: 13px 18px;
-  font-size: 15px;
+  font-size: var(--text-md);
   font-weight: 600;
   font-family: inherit;
   letter-spacing: 0.01em;
@@ -369,7 +642,10 @@ body {
   transform: scale(0.99);
 }
 
-.btn:disabled {
+/* Every control that can be off looks it the same way. */
+.btn:disabled,
+.icon-btn:disabled,
+input:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -398,8 +674,9 @@ body {
 
 .btn.small {
   width: auto;
+  min-height: 44px;
   padding: 9px 14px;
-  font-size: 13px;
+  font-size: var(--text-sm);
   border-radius: var(--radius-sm);
 }
 
@@ -416,23 +693,30 @@ body {
 
 .action {
   display: flex;
-  flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  padding: 18px 10px;
-  background: var(--bg-elev);
+  min-height: 52px;
+  padding: 0 10px;
+  background: var(--btn-bg);
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   color: var(--text);
   font-weight: 600;
-  font-size: 14px;
+  font-size: var(--text-md);
   font-family: inherit;
   cursor: pointer;
 }
 
-.action span.glyph {
-  font-size: 20px;
-  color: var(--accent);
+.action.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.action.primary:active {
+  background: var(--accent-dark);
+  border-color: var(--accent-dark);
 }
 
 /* ---------------- forms ---------------- */
@@ -444,7 +728,7 @@ body {
 }
 
 .field label {
-  font-size: 12px;
+  font-size: var(--text-xs);
   text-transform: uppercase;
   letter-spacing: 0.9px;
   color: var(--text-faint);
@@ -460,21 +744,14 @@ select {
   color: var(--text);
   border-radius: var(--radius-sm);
   padding: 14px;
-  font-size: 16px; /* prevents mobile zoom-on-focus */
+  font-size: var(--text-lg); /* 16px or more prevents mobile zoom-on-focus */
   font-family: inherit;
-  outline: none;
-  transition: border-color 0.15s;
-}
-
-input:focus,
-textarea:focus {
-  border-color: var(--accent-dark);
 }
 
 input.mono,
 textarea.mono {
   font-family: var(--mono);
-  font-size: 14px;
+  font-size: var(--text-md);
   letter-spacing: 0.4px;
 }
 
@@ -482,31 +759,130 @@ textarea {
   resize: none;
 }
 
+/* ---------------- send, step by step ---------------- */
+
+.steps {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-xs);
+  color: var(--text-dim);
+}
+
+.steps li {
+  padding-top: 6px;
+  border-top: 2px solid var(--line);
+}
+
+.steps li.reached {
+  border-color: var(--accent-dark);
+}
+
+.steps li[aria-current] {
+  border-color: var(--link);
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Step two: who step one settled on, whole. */
+.send-to {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.send-to .grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.send-to .name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.send-to .address {
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+input.amount {
+  color: var(--money);
+  font-size: calc(var(--text-hero) * 0.55);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
 .hint {
-  font-size: 12px;
+  font-size: var(--text-xs);
   color: var(--text-faint);
   line-height: 1.4;
 }
 
 .error {
-  font-size: 13px;
+  font-size: var(--text-sm);
   color: var(--danger);
   word-break: break-word;
   white-space: pre-wrap;
 }
 
 .notice {
-  font-size: 13px;
-  color: var(--accent);
-  background: var(--accent-08);
-  border: 1px solid var(--accent-25);
+  font-size: var(--text-sm);
+  color: var(--text-body);
+  border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   padding: 12px;
   line-height: 1.45;
 }
 
+/* Something is not verified: an icon, a heading, the reason and two links. */
+.notice.warn {
+  display: flex;
+  gap: 10px;
+  border-color: var(--warn-line);
+  overflow-wrap: anywhere;
+}
+
+.notice.warn > .icon {
+  color: var(--warn);
+}
+
+.notice.warn strong {
+  color: var(--text);
+}
+
+.notice-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 24px;
+  margin-bottom: -8px;
+}
+
+.notice-links button,
+.send-to button,
+.see-all {
+  min-height: 44px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--link);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.see-all {
+  align-self: flex-start;
+  margin-top: -8px;
+}
+
 .success-box {
-  font-size: 13px;
+  font-size: var(--text-sm);
   color: var(--success);
   background: var(--success-08);
   border: 1px solid var(--success-30);
@@ -517,6 +893,9 @@ textarea {
 /* ---------------- seed words ---------------- */
 
 .seed-grid {
+  /* Not selectable, so the phrase cannot be copied to the clipboard. */
+  -webkit-user-select: none;
+  user-select: none;
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
@@ -528,7 +907,7 @@ textarea {
   border-radius: var(--radius-sm);
   padding: 9px 8px;
   font-family: var(--mono);
-  font-size: 12.5px;
+  font-size: var(--text-xs);
   display: flex;
   gap: 6px;
   align-items: baseline;
@@ -538,7 +917,7 @@ textarea {
 .seed-word i {
   color: var(--text-faint);
   font-style: normal;
-  font-size: 10px;
+  font-size: var(--text-xs);
   min-width: 14px;
 }
 
@@ -549,7 +928,7 @@ textarea {
   align-items: center;
   gap: 12px;
   padding: 13px 0;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--line-soft);
 }
 
 .row:last-child {
@@ -561,7 +940,7 @@ button.row-button {
   width: 100%;
   background: transparent;
   border: none;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--line-soft);
   font: inherit;
   color: inherit;
   text-align: left;
@@ -573,11 +952,17 @@ button.row-button:active {
   background: var(--bg-elev);
 }
 
+.row-chevron {
+  flex: 0 0 auto;
+  padding-left: 8px;
+  color: var(--text-faint);
+}
+
 /* Funds by address: the whole row copies, and says so afterwards. */
 .copy-tag {
   flex: 0 0 auto;
   padding-left: 10px;
-  font-size: 10px;
+  font-size: var(--text-xs);
   font-weight: 700;
   letter-spacing: 0.5px;
   text-transform: uppercase;
@@ -588,40 +973,25 @@ button.row-button:active {
   color: var(--success);
 }
 
-/* Recent activity: the newest row, plus a one-tap expander for the last 25. */
-.expand-toggle {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  width: 100%;
-  margin-top: 8px;
-  padding: 9px 12px;
-  appearance: none;
-  background: transparent;
-  border: 1px dashed var(--line);
-  border-radius: var(--radius-sm);
-  color: var(--text-faint);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 650;
-  cursor: pointer;
-}
-
-.expand-toggle:active {
-  background: var(--bg-elev);
-  color: var(--text);
-}
-
-.expand-caret {
-  font-size: 10px;
-}
-
-.row-chevron {
+/* Which way a payment went. */
+.row-icon {
   flex: 0 0 auto;
-  padding-left: 8px;
-  font-size: 13px;
-  color: var(--text-faint);
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--bg-elev-2);
+  color: var(--text-dim);
+}
+
+.row-icon.received {
+  background: var(--accent-14);
+  color: var(--link);
+}
+
+.row-icon.sent {
+  color: var(--text);
 }
 
 .row .grow {
@@ -631,11 +1001,11 @@ button.row-button:active {
 
 .row .title {
   font-weight: 600;
-  font-size: 14px;
+  font-size: var(--text-md);
 }
 
 .row .sub {
-  font-size: 12px;
+  font-size: var(--text-xs);
   color: var(--text-faint);
   font-family: var(--mono);
   overflow: hidden;
@@ -643,61 +1013,155 @@ button.row-button:active {
   white-space: nowrap;
 }
 
+/*
+ * Activity row: the id and the date share one line, and a phone-width line fits
+ * the id alone — so with `.sub`'s nowrap + ellipsis the date was cut to "…" and
+ * historical rows showed no date at all. The id gives way instead; the date
+ * never truncates.
+ */
+.row .sub.sub-when {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.row .sub.sub-when .sub-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row .sub.sub-when .sub-time {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* A value that must be read whole, such as a payment's destination. */
+.row .sub.whole {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .row .value {
   font-family: var(--mono);
-  font-size: 13.5px;
+  font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-/* ---------------- ElectrumX server rows ----------------
-   A `host:port` has no spaces, so it cannot wrap on its own: inside a 400px
-   popup a long address simply overflowed its flex item and ran under the Use /
-   Remove buttons. The address now gets its own line and is allowed to break
-   anywhere (Android does the same), and the actions stack into a column so the
-   address has room without the buttons shrinking to unreadable. */
+/* An amount of RXD, as opposed to a count or a token quantity. */
+.row .value.money {
+  color: var(--money);
+}
+
+/* The list of Settings: an icon, the page's title and what is inside. */
+.settings-icon {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elev);
+  color: var(--link);
+}
+
+.settings-row .title,
+.settings-inside {
+  display: block;
+}
+
+.settings-inside {
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+/* One choice of a few, side by side: radio inputs under their labels. */
+.segments {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--btn-bg);
+}
+
+.segments label {
+  flex: 1 1 0;
+  position: relative;
+}
+
+.segments input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.segments span {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  border-radius: var(--radius);
+  font-weight: 600;
+}
+
+.segments input:checked + span {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.segments input:focus-visible + span {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+
+/* Server rows in Settings. A hostname can be long, so the URL wraps and the
+   action buttons keep their size instead of being pushed off-screen. */
 .server-row {
   align-items: flex-start;
-  /* Two buttons stacked at the right make a tall row; trim its padding so three
-     servers do not fill the whole screen. */
-  padding: 11px 0;
 }
 
 .server-url {
   font-family: var(--mono);
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   font-weight: 600;
-  line-height: 1.35;
-  color: var(--text);
   overflow-wrap: anywhere;
 }
 
 .server-meta {
-  margin-top: 3px;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   color: var(--text-faint);
+  margin-top: 2px;
 }
 
 .server-actions {
   display: flex;
-  flex-direction: column;
-  gap: 5px;
+  gap: 8px;
   flex: 0 0 auto;
 }
 
-.server-actions .btn.small {
-  padding: 6px 10px;
-  font-size: 12px;
-  min-width: 62px;
-}
-
 .section-title {
-  font-size: 12px;
+  font-size: var(--text-xs);
   text-transform: uppercase;
   letter-spacing: 1px;
   color: var(--text-faint);
   font-weight: 700;
   margin: 4px 0 -6px 2px;
+}
+
+.section-title.plain {
+  font-size: var(--text-sm);
+  text-transform: none;
+  letter-spacing: normal;
+  font-weight: 500;
 }
 
 /* ---------------- misc ---------------- */
@@ -720,7 +1184,7 @@ button.row-button:active {
 
 .address-box {
   font-family: var(--mono);
-  font-size: 13.5px;
+  font-size: var(--text-sm);
   line-height: 1.6;
   word-break: break-all;
   background: var(--bg);
@@ -749,7 +1213,7 @@ button.row-button:active {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   font-weight: 700;
   letter-spacing: 0.5px;
   text-transform: uppercase;
@@ -767,9 +1231,15 @@ button.row-button:active {
 }
 
 .pill.warn {
-  color: var(--accent);
-  border-color: var(--accent-35);
-  background: var(--accent-08);
+  color: var(--warn);
+  border-color: var(--warn-line);
+  background: transparent;
+}
+
+/* Beside an id and a date on a phone's width. */
+#activity-rows .pill {
+  padding: 3px 6px;
+  letter-spacing: 0;
 }
 
 .dot {
@@ -795,30 +1265,20 @@ button.row-button:active {
   }
 }
 
-/*
- * A splash fills the shell and centres its contents — but only when it *is* the
- * shell (boot, busy). Onboarding's welcome step and Unlock put `.content`
- * beside it, and there the splash must keep its natural height so `.content` can
- * take the rest and pin its fields and buttons to the bottom.
- *
- * `min-height: 100%` used to cover both cases by accident: against an
- * auto-height `.app` it resolved to nothing, so a splash with a sibling stayed
- * at its content height. Once `.app` became a definite height (see the popup
- * sizing block) it resolved to the full 600px popup and squeezed `.content` to
- * 8px, which clipped both welcome buttons and the whole unlock form.
- */
+@media (prefers-reduced-motion: reduce) {
+  .spin {
+    animation: none;
+  }
+}
+
 .splash {
+  min-height: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 16px;
   text-align: center;
-}
-
-.splash:only-child {
-  flex: 1;
-  min-height: 0;
 }
 
 .splash .brand-mark {
@@ -844,6 +1304,11 @@ button.row-button:active {
   padding: 16px;
 }
 
+/* It takes the focus when it opens, but it is not a control. */
+.sheet:focus-visible {
+  outline: none;
+}
+
 .sheet {
   background: var(--bg-elev);
   border: 1px solid var(--line);
@@ -860,17 +1325,12 @@ button.row-button:active {
 
 .hr {
   height: 1px;
-  background: var(--line);
+  background: var(--line-soft);
   border: none;
   margin: 2px 0;
 }
 
 /* ---------------- glyph tokens ---------------- */
-
-/* Three-way Home actions (Send / Receive / Tokens). */
-.actions.trio {
-  grid-template-columns: repeat(3, 1fr);
-}
 
 .token-icon {
   flex: 0 0 auto;
@@ -912,7 +1372,7 @@ button.row-button:active {
 
 .token-name {
   font-weight: 700;
-  font-size: 19px;
+  font-size: var(--text-xl);
   line-height: 1.2;
   overflow-wrap: anywhere;
 }
@@ -924,7 +1384,7 @@ button.row-button:active {
 }
 
 .token-amount {
-  font-size: 22px;
+  font-size: var(--text-xl);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
@@ -934,7 +1394,7 @@ button.row-button:active {
 }
 
 .token-desc {
-  font-size: 14px;
+  font-size: var(--text-md);
   color: var(--text-body);
   line-height: 1.5;
   white-space: pre-wrap;
@@ -949,7 +1409,7 @@ button.row-button:active {
 }
 
 .token-attr {
-  font-size: 12px;
+  font-size: var(--text-xs);
   padding: 4px 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
@@ -963,44 +1423,21 @@ button.row-button:active {
   font-weight: 600;
 }
 
-/* ============================================================
-   Extension popup sizing
+/* ---------------- extension popup ---------------- */
 
-   The Android build filled a WebView viewport. A popup instead sizes the browser
-   window from the document, and Chrome caps that at 800x600 - so declare the
-   window explicitly here. The height is fixed rather than min-height: a
-   content-driven height would let a long transaction list push the popup to the
-   cap and then scroll the entire document, header included, instead of just the
-   list. `.content` is that scroll container (see the app shell section above);
-   the header stays put while the list moves under it.
-   ============================================================ */
+/* Chrome sizes the popup window from the document, up to 800 x 600, so the
+   size is stated here. A screen longer than that scrolls as a page, under the
+   bottom bar, which stays where it is. */
 html {
-  /* Explicit window for the popup: Chrome sizes the window from the document
-     and caps that at 800x600. */
   width: 400px;
   height: 600px;
-  /* Vertical overflow stays reachable. `overflow: hidden` here (with the same on
-     body) is what made everything below the fold unreachable whenever the popup
-     was given less height than it asked for — a small browser window, or a page
-     zoom that shrinks the available viewport. In the normal case the shell is
-     exactly 600px tall and this scrolls nothing. */
-  overflow-y: auto;
-  overflow-x: hidden;
+  /* No scrollbar is drawn, as on the phone: on Windows it takes its width out
+     of the 400px, and the page then scrolls sideways as well. The wheel, the
+     trackpad and the keyboard scroll as usual. */
+  scrollbar-width: none;
 }
 
-body {
-  width: 400px;
-  height: 100%;
-  overflow: hidden;
-}
-
-/* Where the startup watchdog (src/boot-guard.ts) renders when nothing mounted. */
-.boot-error {
-  margin: 0;
-  padding: 16px;
-  height: 100%;
-  overflow: auto;
-  font: 12px/1.5 ui-monospace, Consolas, monospace;
-  color: var(--danger);
-  white-space: pre-wrap;
+/* Chrome before 121 does not know `scrollbar-width`. */
+html::-webkit-scrollbar {
+  display: none;
 }

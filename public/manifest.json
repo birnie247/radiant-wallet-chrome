@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Lumen RXD Wallet",
-  "version": "1.4.0",
+  "version": "2.0.1",
   "description": "Lumen RXD Wallet - non-custodial Radiant (RXD) wallet. Keys are generated, encrypted and used to sign entirely in your browser.",
   "minimum_chrome_version": "116",
   "icons": {
@@ -27,5 +27,8 @@
   "permissions": [
     "storage",
     "offscreen"
-  ]
+  ],
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' wss: https://api.coingecko.com https://api.coinpaprika.com https://rxdexplorer.com https://radiantcore.org; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
+  }
 }

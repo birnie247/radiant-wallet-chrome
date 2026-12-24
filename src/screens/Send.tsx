@@ -1,125 +1,88 @@
 import { useState } from "react";
-import { formatRxd, parseRxd, shortId } from "../lib/money";
+import { formatRxd, parseRxd } from "../lib/money";
 import { explorerTxUrl } from "../lib/explorer";
 import { openExternalUrl } from "../lib/openTab";
+import { useBack } from "../lib/back";
+import RecipientField, { useRecipient } from "../components/RecipientField";
+import { Icon } from "../components/Icon";
+import StepMarker from "../components/StepMarker";
+import RecentRecipients from "../components/RecentRecipients";
+import ChosenRecipient from "../components/ChosenRecipient";
+import { PassphraseField, ReviewButtons, useReviewStep } from "../components/ReviewControls";
+import { useSendFlow } from "../lib/useSendFlow";
 import {
-  confirmWithPassphrase,
-  type ConfirmMethod,
-} from "../lib/reauth";
-import {
-  FAST_FEE_RATE,
+  FEE_TIERS,
   MIN_FEE_RATE,
   broadcast,
   buildPayment,
-  checkAddress,
+  describePayment,
+  maxSendable,
   type PaymentPlan,
+  type ScanResult,
 } from "../lib/wallet";
 import type { Nav } from "../types";
 
-const FEE_TIERS: { label: string; rate: bigint; note: string }[] = [
-  { label: "Standard", rate: MIN_FEE_RATE, note: "~10k photons/byte" },
-  { label: "Fast", rate: 25_000n, note: "~25k photons/byte" },
-  { label: "Priority", rate: FAST_FEE_RATE, note: "~50k photons/byte" },
-];
-
-export default function Send({ nav }: { nav: Nav }) {
+export default function Send({ nav, initialTo }: { nav: Nav; initialTo?: string }) {
   const { session } = nav;
   const network = session.secrets.network;
 
-  const [to, setTo] = useState("");
   const [amount, setAmount] = useState("");
+  const recipient = useRecipient({
+    lookupsEnabled: nav.nameLookups,
+    initialText: initialTo,
+    onLinkAmount: (photons) => setAmount(formatRxd(photons, 8).replace(/,/g, "")),
+  });
   const [feeRate, setFeeRate] = useState<bigint>(MIN_FEE_RATE);
-  const [plan, setPlan] = useState<PaymentPlan | null>(null);
-  const [txid, setTxid] = useState("");
-  const [error, setError] = useState("");
-  const [working, setWorking] = useState(false);
-
-  const trimmedTo = to.trim();
-  const addressCheck = trimmedTo ? checkAddress(trimmedTo) : null;
+  const [linkError, setLinkError] = useState("");
+  /** Reviews the signed plan, and the name it pays when its address came from one. */
+  const flow = useSendFlow<{ plan: PaymentPlan; paidName: string | null }>(nav, recipient, {
+    payment: "payment",
+    unconfirmed: "Could not confirm this payment",
+    maybeSent:
+      "It may still have gone out: confirming again re-sends this same payment, which cannot be paid twice.",
+  });
+  const { step, reviewing, txid, error, setError, working, checking, settling, backToWho } = flow;
 
   function review() {
-    setError("");
-    try {
-      const photons = parseRxd(amount);
-      const built = buildPayment({
+    return flow.review((to, paidName) => ({
+      plan: buildPayment({
         scan: session.scan,
-        to: trimmedTo,
-        amount: photons,
+        to,
+        amount: parseRxd(amount),
         feeRate,
         network,
-      });
-      setPlan(built);
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  }
-
-  async function confirm(passphrase: string) {
-    if (!plan) return;
-    setError("");
-    setWorking(true);
-    try {
-      // Re-authenticate before moving funds (security report LOW/MED-3): a session
-      // remembered across popup opens must not, on its own, be enough to authorise
-      // a payment.
-      await confirmWithPassphrase(passphrase, session.secrets);
-    } catch (e) {
-      setError((e as Error).message || "Could not confirm this payment");
-      setWorking(false);
-      return;
-    }
-    try {
-      const sent = await broadcast(session.client, plan);
-      setTxid(sent);
-      setPlan(null);
-      await nav.refresh();
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setWorking(false);
-    }
+      }),
+      paidName,
+    }));
   }
 
   function useMax() {
     setError("");
-    if (!addressCheck?.ok) {
-      setError("Enter a valid destination address first");
-      return;
-    }
-    // Walk the amount down until the wallet can actually fund it, so "Max"
-    // never proposes an amount the fee would make unspendable.
-    let candidate = session.scan.total;
-    const step = feeRate * 10n;
-    for (let i = 0; i < 12 && candidate > 0n; i++) {
-      try {
-        buildPayment({
-          scan: session.scan,
-          to: trimmedTo,
-          amount: candidate,
-          feeRate,
-          network,
-        });
-        setAmount(formatRxd(candidate, 8).replace(/,/g, ""));
-        return;
-      } catch {
-        candidate -= step;
-      }
-    }
-    setError("Nothing spendable in this wallet");
+    const max = maxSendable(session.scan, feeRate);
+    if (max > 0n) setAmount(formatRxd(max, 8).replace(/,/g, ""));
+    else setError("Nothing spendable in this wallet");
   }
+
+  // The form behind "Sent" is done with: Back is Close.
+  useBack(!!txid, () => {
+    nav.openTab("home");
+    return true;
+  });
 
   if (txid) {
     return (
       <div className="app">
         <div className="topbar">
-          <button className="icon-btn" onClick={() => nav.go("home")}>
-            ×
+          <button className="icon-btn" aria-label="Close" onClick={() => nav.openTab("home")}>
+            <Icon name="close" />
           </button>
           <h1>Sent</h1>
         </div>
         <div className="content">
           <div className="success-box">
-            Transaction broadcast to the Radiant network.
+            {flow.recovered
+              ? "Your earlier payment did go out. Nothing new was sent."
+              : "Transaction broadcast to the Radiant network."}
           </div>
           <div className="card">
             <div className="balance-label">Transaction ID</div>
@@ -132,18 +95,67 @@ export default function Send({ nav }: { nav: Nav }) {
               className="btn"
               onClick={() => {
                 const url = explorerTxUrl(txid);
-                if (url) void openExternalUrl(url).catch(() => undefined);
+                setLinkError("");
+                if (url) void openExternalUrl(url).catch((e) => setLinkError((e as Error).message));
               }}
             >
-              View on explorer ↗
+              View on explorer <Icon name="external" size={16} />
             </button>
           )}
+          {linkError && <div className="error">{linkError}</div>}
           <div className="hint">
             It can take a few minutes to confirm — Radiant targets a 5 minute
             block time. Your balance updates on its own once the network sees it.
           </div>
-          <button className="btn primary" onClick={() => nav.go("home")}>
+          <button className="btn primary" onClick={() => nav.openTab("home")}>
             Done
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (reviewing) {
+    const { plan, paidName } = reviewing;
+    return (
+      <ReviewStep
+        plan={plan}
+        paidName={paidName}
+        scan={session.scan}
+        working={working}
+        error={error}
+        onCancel={flow.cancelReview}
+        onConfirm={(passphrase) =>
+          void flow.confirm(passphrase, async (beforeBroadcast) => {
+            await beforeBroadcast(plan.txid);
+            return broadcast(session.client, plan);
+          })
+        }
+      />
+    );
+  }
+
+  if (step === "who") {
+    return (
+      <div className="app">
+        <div className="topbar">
+          <button className="icon-btn" aria-label="Back" onClick={nav.back}>
+            <Icon name="back" />
+          </button>
+          <h1>Send RXD</h1>
+        </div>
+
+        <div className="content send-step">
+          <StepMarker step={1} />
+          <RecipientField control={recipient} />
+
+          {error && <div className="error">{error}</div>}
+
+          <RecentRecipients history={nav.history} onPick={recipient.setText} />
+
+          <div className="spacer" />
+          <button className="btn primary" disabled={!recipient.address} onClick={flow.toAmount}>
+            Next
           </button>
         </div>
       </div>
@@ -153,33 +165,20 @@ export default function Send({ nav }: { nav: Nav }) {
   return (
     <div className="app">
       <div className="topbar">
-        <button className="icon-btn" onClick={() => nav.go("home")}>
-          ←
+        <button className="icon-btn" aria-label="Back" onClick={backToWho}>
+          <Icon name="back" />
         </button>
         <h1>Send RXD</h1>
       </div>
 
-      <div className="content">
-        <div className="field">
-          <label>To</label>
-          <input
-            className="mono"
-            value={to}
-            onChange={(e) => setTo(e.target.value)}
-            placeholder="Radiant address (starts with 1)"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-          />
-          {addressCheck && !addressCheck.ok && (
-            <div className="error">{addressCheck.error}</div>
-          )}
-          {addressCheck?.ok && <div className="hint">Address looks valid ✓</div>}
-        </div>
+      <div className="content send-step">
+        <StepMarker step={2} />
+        <ChosenRecipient control={recipient} onChange={backToWho} />
 
         <div className="field">
           <label>Amount (RXD)</label>
           <input
+            className="amount"
             value={amount}
             onChange={(e) => setAmount(e.target.value)}
             placeholder="0.00000000"
@@ -219,134 +218,107 @@ export default function Send({ nav }: { nav: Nav }) {
           </div>
         </div>
 
-        {error && !plan && <div className="error">{error}</div>}
+        {error && <div className="error">{error}</div>}
 
         <div className="spacer" />
+        {settling && <div className="hint center">Checking your last payment…</div>}
         <button
           className="btn primary"
-          disabled={!addressCheck?.ok || !amount || working}
-          onClick={review}
+          disabled={!recipient.address || !amount || working || settling || checking}
+          onClick={() => void review()}
         >
-          Review transaction
+          {checking ? "Checking the name…" : "Review transaction"}
         </button>
       </div>
-
-      {plan && (
-        <ReviewSheet
-          plan={plan}
-          to={trimmedTo}
-          amount={parseRxdSafe(amount)}
-          working={working}
-          error={error}
-          onCancel={() => {
-            setPlan(null);
-            setError("");
-          }}
-          onConfirm={confirm}
-        />
-      )}
     </div>
   );
 }
 
-function parseRxdSafe(value: string): bigint {
-  try {
-    return parseRxd(value);
-  } catch {
-    return 0n;
-  }
-}
-
-function ReviewSheet({
+function ReviewStep({
   plan,
-  to,
-  amount,
+  paidName,
+  scan,
   working,
   error,
   onCancel,
   onConfirm,
 }: {
   plan: PaymentPlan;
-  to: string;
-  amount: bigint;
+  paidName: string | null;
+  scan: ScanResult;
   working: boolean;
   error: string;
   onCancel: () => void;
   onConfirm: (passphrase: string) => void;
 }) {
-  const total = amount + plan.fee;
-  // Send-time re-authentication (security report LOW/MED-3).
-  const [passphrase, setPassphrase] = useState("");
+  // Read from the signed transaction, not from the form it was built from.
+  const { outputs, fee } = describePayment(plan, scan);
+  const leaving = outputs.filter((o) => !o.own).reduce((sum, o) => sum + o.value, 0n) + fee;
+  const control = useReviewStep(working, onCancel, onConfirm);
 
   return (
-    <div className="sheet-backdrop" onClick={onCancel}>
-      <div className="sheet" onClick={(e) => e.stopPropagation()}>
-        <div style={{ fontWeight: 700, fontSize: 17 }}>Confirm payment</div>
+    <div className="app">
+      <div className="topbar">
+        {/* Not while confirming: leaving would not stop the payment, which still goes out. */}
+        <button className="icon-btn" aria-label="Back" onClick={onCancel} disabled={working}>
+          <Icon name="back" />
+        </button>
+        <h1>Confirm payment</h1>
+      </div>
 
-        <div className="card tight" style={{ background: "var(--bg)" }}>
-          <div className="row" style={{ paddingTop: 0 }}>
-            <div className="grow">
-              <div className="title">Sending</div>
+      <div className="content">
+        <StepMarker step={3} />
+        <div className="card tight">
+          {outputs.map((output, i) => (
+            <div className="row" style={i === 0 ? { paddingTop: 0 } : undefined} key={i}>
+              <div className="grow">
+                <div className="title">
+                  {i === 0 ? "Sending to" : output.own ? "Change, back to this wallet" : "Also sending to"}
+                </div>
+                {i === 0 && paidName && <div className="sub">{paidName}</div>}
+                <div className="sub whole">{output.address || "a script that is not an address"}</div>
+              </div>
+              <div className="value money">{formatRxd(output.value, 8)} RXD</div>
             </div>
-            <div className="value">{formatRxd(amount, 8)} RXD</div>
-          </div>
-          <div className="row">
-            <div className="grow">
-              <div className="title">To</div>
-              <div className="sub">{shortId(to, 14, 10)}</div>
-            </div>
-          </div>
+          ))}
           <div className="row">
             <div className="grow">
               <div className="title">Network fee</div>
               <div className="sub">{plan.inputsUsed} input(s)</div>
             </div>
-            <div className="value">{formatRxd(plan.fee, 8)}</div>
+            <div className="value money">{formatRxd(fee, 8)}</div>
           </div>
           <div className="row">
             <div className="grow">
-              <div className="title">Total deducted</div>
+              <div className="title">Total leaving this wallet</div>
             </div>
-            <div className="value">{formatRxd(total, 8)} RXD</div>
+            <div className="value money">{formatRxd(leaving, 8)} RXD</div>
           </div>
         </div>
 
+        {outputs[0]?.own && (
+          <div className="notice">
+            That is one of your own addresses: the payment comes back to this
+            wallet, and only the network fee is spent.
+          </div>
+        )}
+
         {error && <div className="error">{error}</div>}
 
-        <div className="field">
-          <label>Confirm passphrase</label>
-          <input
-            type="password"
-            value={passphrase}
-            onChange={(e) => setPassphrase(e.target.value)}
-            placeholder="Re-enter to authorise this payment"
-            autoCapitalize="none"
-            autoCorrect="off"
-            disabled={working}
-          />
+        <div className="spacer" />
+        <PassphraseField control={control} placeholder="Re-enter to authorise this payment">
           <div className="hint">
             Required even though the wallet is unlocked — this is what stops a
             hijacked session from spending on your behalf.
           </div>
-        </div>
+        </PassphraseField>
 
         <div className="hint">
           Signed on this device with SIGHASH_ALL|FORKID. A broadcast transaction
           cannot be undone.
         </div>
 
-        <div className="btn-row">
-          <button className="btn ghost" onClick={onCancel} disabled={working}>
-            Cancel
-          </button>
-          <button
-            className="btn primary"
-            onClick={() => onConfirm(passphrase)}
-            disabled={working || passphrase.length === 0}
-          >
-            {working ? "Sending…" : "Confirm & send"}
-          </button>
-        </div>
+        <ReviewButtons control={control} />
       </div>
     </div>
   );

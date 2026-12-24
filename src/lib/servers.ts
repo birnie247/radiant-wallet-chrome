@@ -1,41 +1,40 @@
 /**
- * ElectrumX endpoints for Radiant, and the servers the user adds to them.
+ * ElectrumX endpoints for Radiant.
  *
  * Transport: the Radiant SDK speaks ElectrumX over **WebSocket** JSON-RPC, so
- * every endpoint here is `wss://` AND on a WebSocket port. The two are easy to
- * confuse: on 2026-11-06 `electrumx.radiantcore.org` answered `server.version`
- * on :50012 over raw TLS + line protocol, while :50001-:50004 and :50022 were
- * closed on it - the usable endpoint was `wss://electrumx.radiantcore.org:443`.
- * A host that "answers on 50012" is therefore not usable here: a browser
- * WebSocket cannot speak the line protocol, it fails the HTTP upgrade.
- *
- * Plain `ws://` is refused everywhere. An extension page is a secure context, so
- * Chrome blocks an insecure WebSocket as mixed content; offering it would only
- * produce a confusing failure.
+ * every endpoint below is `wss://` AND on a WebSocket port. The two are easy to
+ * confuse. On 2026-11-06 `electrumx.radiantcore.org` answered `server.version`
+ * on :50012 over raw TLS + line protocol, while :50001/:50002/:50003/:50004/
+ * :50022 were all closed on it — and the *usable* endpoint turned out to be
+ * `wss://electrumx.radiantcore.org:443`. A host that "answers on 50012" is
+ * therefore not automatically usable here: a browser/Capacitor WebSocket cannot
+ * speak the line protocol, it fails the HTTP upgrade.
  *
  * The historical 50001/50002 hosts (`electrum.radiant.ovh`,
- * `electrum.radiantblockchain.org`) are dead - neither hostname resolves - and
+ * `electrum.radiantblockchain.org`) are dead — neither hostname resolves — and
  * `electrumx.radiant.ovh`, `electrumx.radiantexplorer.com` and
  * `electrumx2.radiantexplorer.com` no longer serve a WebSocket port. Do not
  * reintroduce any of them.
  *
  * Trust model (security report MEDIUM-2):
- *   - Every endpoint is `wss://` with a hostname, so the TLS certificate is
+ *   • Every endpoint is `wss://` with a hostname, so the TLS certificate is
  *     actually verifiable. A bare-IP endpoint was REMOVED: an IP cannot match a
- *     certificate identity, which silently degrades to "trust the network".
- *   - `operator` groups endpoints that share an administrator. Cross-checking two
- *     servers from the same operator proves nothing, so quorum logic (see
- *     crossCheckTip in wallet.ts) only counts distinct operators.
- *   - `verified` is not a UI label - connect() tries verified servers first and
+ *     certificate's identity, which silently degrades to "trust the network".
+ *   • `operator` groups endpoints that share an administrator. Cross-checking
+ *     two servers from the same operator proves nothing, so quorum logic
+ *     (see crossCheckTip in wallet.ts) only counts distinct operators.
+ *   • `verified` is not a UI label — connect() tries verified servers first and
  *     only falls back to unverified ones. Both flags describe the node operator,
  *     not the chain.
  *
- * Merkle proofs are verified against headers (see src/lib/spv.ts), but proof of
- * work only back to this build checkpoint, and the difficulty-adjustment rule is
- * not checked. Treat the Electrum server as a semi-trusted view of the chain.
+ * Proofs live in spv.ts: header proof of work, chain linkage from a pinned
+ * checkpoint and merkle inclusion are verified there, and the chain is anchored
+ * to an independent operator's tip (crossCheckTip in wallet.ts). The balance
+ * itself is still what the server reports, and a server can leave things out.
  *
- * The list below is the CURATED DEFAULT, not a policy: Settings lets the user add
- * an endpoint of their own and remove any entry (see "User-managed servers").
+ * The list below is the CURATED DEFAULT, not a policy: Settings lets the user
+ * add an endpoint of their own and remove any entry (see "User-managed servers"
+ * further down).
  */
 import type { NetworkName } from "@radiant-core/sdk";
 import { getItem, removeItem, setItem } from "./storage";
@@ -46,40 +45,48 @@ export interface ServerEntry {
   operator: string;
   /**
    * True only for endpoints that answered a live `server.version` handshake.
-   * These are the ones `connect()` will try on its own - see autoCandidates().
+   * These are the ones `connect()` will try on its own — see autoCandidates().
    */
   verified: boolean;
   /** Added by the user in Settings rather than curated in this file. */
   custom?: boolean;
 }
+
 /**
- * Last live probe: 2026-11-08, the same one the Android build pins. All four
- * mainnet endpoints below completed a `server.version` handshake and reported
- * Radiant genesis. On 2026-11-06 the tips were 479,536 / 479,536 / 479,538 - the
+ * Last live probe: 2026-11-08 (`npm run probe`). All four mainnet endpoints
+ * below completed a `server.version` handshake and reported Radiant's genesis
+ * hash. On 2026-11-06 the tips were 479,536 / 479,536 / 479,538 — the
  * radiantcore.org peer was two blocks ahead, so none of them was stale.
  *
- * `wss://rxdexplorer.com` is deliberately FIRST: it is the default a fresh install
- * lands on, so it is the endpoint most users will actually talk to. On 2026-11-08
- * it answered in 315 ms as `ElectrumX 1.4.1` at height 480,110, with a valid
- * Let's Encrypt certificate (CN=rxdexplorer.com, chain verified, expires
- * 2027-02-05) and a `genesis_hash` equal to GENESIS_HASH in spv.ts. It listens on
- * :443 only - `:50022` times out.
+ * `wss://rxdexplorer.com` is deliberately FIRST: it is the default a fresh
+ * install lands on, so it is the endpoint most users will actually talk to. On
+ * 2026-11-08 it answered in 315 ms as `ElectrumX 1.4.1` at height 480,110, with
+ * a valid Let's Encrypt certificate (CN=rxdexplorer.com, SANs rxdexplorer.com
+ * and www.rxdexplorer.com, chain verified, expires 2027-02-05) and a
+ * `genesis_hash` equal to {@link GENESIS_HASH} in spv.ts. It listens on :443
+ * only — `:50022` times out.
  *
  * It is operated by this wallet's maintainer, so its `operator` value is a known
- * fact rather than the hostname guess used for user-added servers. That is also why
- * the tip cross-check still earns its keep: this server is compared against
- * radiant4people.com and radiantcore.org, neither of which the maintainer has any
- * part in. A user who wants to trust nothing connected to this project can press
- * Use on either of those in Settings.
+ * fact rather than the hostname guess used for user-added servers. That is also
+ * why the tip cross-check still earns its keep: this server is compared against
+ * `radiant4people.com` and `radiantcore.org`, neither of which the maintainer
+ * has any part in. A user who wants to trust nothing connected to this project
+ * should press Use on one of those two in Settings.
+ *
+ * Unverified on 2026-12-20: `electrumx.radiant4people.com:50022` presents the
+ * certificate of electrumx2.radiant4people.com (ERR_TLS_CERT_ALTNAME_INVALID),
+ * so the WebView can never connect to it. The probe used to skip certificate
+ * checks and passed it.
  *
  * Removed on 2026-11-06:
- *   - `radiant2/radiantus/radiant4.bladenet.online:50022` - all three timed out.
- *   - `wss://radiantcore.org:50004` - that host serves WebSocket on :443 only.
+ *   • `radiant2/radiantus/radiant4.bladenet.online:50022` — all three timed out.
+ *   • `wss://radiantcore.org:50004` — that host serves WebSocket on :443 only;
+ *     :50004 has no listener.
  *
- * If a listed endpoint dies, flag it `verified: false` instead of deleting it: it
- * drops out of the automatic connect order (see autoCandidates) but stays
- * selectable in Settings, so a dead host can never add ~7s of silence to every
- * connection attempt.
+ * Re-check with `npm run probe`. If a listed endpoint dies, flag it
+ * `verified: false` instead of deleting it: it drops out of the automatic connect
+ * order (see autoCandidates) but stays selectable in Settings, so a dead host can
+ * never add ~7s of silence to every connection attempt.
  */
 export const SERVERS: Record<NetworkName, ServerEntry[]> = {
   mainnet: [
@@ -91,7 +98,8 @@ export const SERVERS: Record<NetworkName, ServerEntry[]> = {
     {
       url: "wss://electrumx.radiant4people.com:50022",
       operator: "radiant4people.com",
-      verified: true,
+      // Its certificate names electrumx2.radiant4people.com only (see above).
+      verified: false,
     },
     {
       url: "wss://electrumx2.radiant4people.com:50022",
@@ -103,9 +111,9 @@ export const SERVERS: Record<NetworkName, ServerEntry[]> = {
       operator: "radiantcore.org",
       verified: true,
     },
-    // NOTE: the bare-IP endpoint wss://82.180.136.182:50004 was removed (see the
-    // trust-model note above). That IP is still current - it is what both
-    // radiantcore.org and electrumx.radiantcore.org resolve to - but only the
+    // NOTE: the bare-IP endpoint wss://82.180.136.182:50004 was removed (see
+    // the trust-model note above). That IP is still current — it is what both
+    // radiantcore.org and electrumx.radiantcore.org resolve to — but only the
     // hostname form has a certificate that can actually be verified.
     // The three *.bladenet.online endpoints were removed on 2026-11-06: all of
     // them timed out, and they were never verified.
@@ -123,17 +131,17 @@ export const SERVERS: Record<NetworkName, ServerEntry[]> = {
  * User-managed servers
  *
  * Storage rules, and why:
- *   - Both lists live in chrome.storage.local, NOT in the encrypted vault. A
- *     server address is not a secret, and changing servers must never ask for the
- *     passphrase - the same reason PREFERRED_KEY lives here.
- *   - Removing a CURATED endpoint only records it as hidden, so
+ *   • Both lists live in localStorage, NOT in the encrypted vault. A server
+ *     address is not a secret, and changing servers must never ask for the
+ *     passphrase — the same reason PREFERRED_KEY lives here.
+ *   • Removing a CURATED endpoint only records it as hidden, so
  *     restoreHiddenServers() brings the defaults back without a rebuild.
- *   - Everything read back from storage is re-validated. A corrupt or hostile
- *     entry must not be able to inject `ws://` or a URL with a path that no
- *     client would ever reach.
- *   - `verified` on a custom entry is a MEASUREMENT - the result of the last
- *     `server.version` handshake - not a promise about who runs the box.
- *   - The last remaining endpoint cannot be removed: a wallet with no server
+ *   • Everything read back from storage is re-validated. A corrupt or hostile
+ *     entry must not be able to inject `ws://` (blocked as mixed content in the
+ *     WebView) or a URL with a path that no client would ever reach.
+ *   • `verified` on a custom entry is a MEASUREMENT — the result of the last
+ *     `server.version` handshake — not a promise about who runs the box.
+ *   • The last remaining endpoint cannot be removed: a wallet with no server
  *     could never connect again.
  * ---------------------------------------------------------------------------
  */
@@ -160,7 +168,7 @@ function readMap<T>(key: string): PerNetwork<T> {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     return parsed as PerNetwork<T>;
   } catch {
-    /* corrupt JSON, or storage unavailable - behave as if nothing was stored */
+    /* private mode, quota, corrupt JSON — behave as if nothing was stored */
     return {};
   }
 }
@@ -172,6 +180,24 @@ function writeMap<T>(key: string, value: PerNetwork<T>): void {
     /* storage unavailable: the change still applies to this session */
   }
 }
+
+/** Country-code domains often sit under these (example.co.uk). */
+const SECOND_LEVELS = new Set(["co", "com", "net", "org", "gov", "ac", "edu"]);
+
+/**
+ * The operator a user-added host probably belongs to: its registrable domain, so
+ * two hosts of one domain count as one opinion in the tip cross-check. Without
+ * the public-suffix list, a two-letter country code under a common second level
+ * (example.co.uk) keeps three labels.
+ */
+export function operatorOf(host: string): string {
+  const labels = host.toLowerCase().split(".");
+  if (labels.length <= 2) return labels.join(".");
+  const [second, top] = labels.slice(-2);
+  const keep = top.length === 2 && SECOND_LEVELS.has(second) ? 3 : 2;
+  return labels.slice(-keep).join(".");
+}
+
 /** Readable host for messages: `wss://[::1]:50022` -> `[::1]`. */
 function hostOf(url: string): string {
   try {
@@ -202,7 +228,7 @@ export function parseServerUrl(
     return { error: "That address is too long." };
   }
   // A bare host is the most common paste, so assume wss:// rather than scolding
-  // the user - it is the only scheme this client can use anyway.
+  // the user — it is the only scheme this client can use anyway.
   const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
     ? trimmed
     : `wss://${trimmed}`;
@@ -213,14 +239,14 @@ export function parseServerUrl(
   } catch {
     return {
       error:
-        "That isn't a valid address - expected something like wss://host:50022.",
+        "That isn't a valid address — expected something like wss://host:50022.",
     };
   }
 
   if (parsed.protocol === "ws:") {
     return {
       error:
-        "Use wss:// rather than ws:// - an extension page is a secure context, so Chrome blocks a plain ws:// socket as mixed content.",
+        "Use wss:// rather than ws:// — Chrome blocks plain ws:// from an extension page as insecure mixed content, so it could never connect.",
     };
   }
   if (parsed.protocol !== "wss:") {
@@ -229,9 +255,14 @@ export function parseServerUrl(
   if (!parsed.hostname) {
     return { error: "The address has no host name." };
   }
+  // A certificate names a host; the curated list dropped its bare-IP endpoint
+  // for the same reason.
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(parsed.hostname) || parsed.hostname.startsWith("[")) {
+    return { error: "Use the server's host name: a certificate cannot prove a bare IP." };
+  }
   if (parsed.username || parsed.password) {
     return {
-      error: "Remove the credentials - ElectrumX over WebSocket takes none.",
+      error: "Remove the credentials — ElectrumX over WebSocket takes none.",
     };
   }
   if (parsed.port) {
@@ -241,7 +272,7 @@ export function parseServerUrl(
     }
   }
   if (parsed.pathname && parsed.pathname !== "/") {
-    return { error: "ElectrumX answers at the root of the host - remove the path." };
+    return { error: "ElectrumX answers at the root of the host — remove the path." };
   }
   if (parsed.search || parsed.hash) {
     return { error: "Remove the query string and fragment." };
@@ -260,6 +291,7 @@ export function canonicalServerUrl(url: string): string {
   const parsed = parseServerUrl(url);
   return "url" in parsed ? parsed.url : url.trim().toLowerCase();
 }
+
 export function serverList(network: NetworkName): string[] {
   return allServers(network).map((s) => s.url);
 }
@@ -298,16 +330,16 @@ function storedHidden(network: NetworkName): string[] {
 export function customServers(network: NetworkName): ServerEntry[] {
   return storedCustom(network).map((entry) => ({
     url: entry.url,
-    // A user-added host is its own operator: the app cannot know who runs it, and
-    // collapsing them all into "custom" would quietly break the tip cross-check,
-    // which only counts distinct operators.
-    operator: hostOf(entry.url),
+    // Its domain is its operator: the app cannot know who runs it, and
+    // collapsing them all into "custom" would quietly break the tip
+    // cross-check, which only counts distinct operators.
+    operator: operatorOf(hostOf(entry.url)),
     verified: entry.verified,
     custom: true,
   }));
 }
 
-/** Curated endpoints the user removed - hidden, restorable, not deleted. */
+/** Curated endpoints the user removed — hidden, restorable, not deleted. */
 export function hiddenServers(network: NetworkName): string[] {
   const hidden = new Set(storedHidden(network).map(canonicalServerUrl));
   return SERVERS[network]
@@ -345,10 +377,11 @@ export function findServer(
     (server) => canonicalServerUrl(server.url) === canon,
   );
 }
+
 /**
  * Add a user-supplied endpoint.
  *
- * Throws a user-facing message when the address is invalid or already listed -
+ * Throws a user-facing message when the address is invalid or already listed —
  * Settings shows it verbatim, so the text is written for the person typing.
  */
 export function addCustomServer(
@@ -376,7 +409,7 @@ export function addCustomServer(
   });
   writeMap(CUSTOM_KEY, map);
 
-  return { url, operator: hostOf(url), verified, custom: true };
+  return { url, operator: operatorOf(hostOf(url)), verified, custom: true };
 }
 
 /** Record the outcome of a handshake test against a user-added endpoint. */
@@ -412,7 +445,7 @@ export function removeServer(network: NetworkName, url: string): void {
   );
   if (remaining.length === 0) {
     throw new Error(
-      "Keep at least one server - add another one before removing this.",
+      "Keep at least one server — add another one before removing this.",
     );
   }
 
@@ -460,11 +493,12 @@ export function restoreHiddenServers(network: NetworkName): void {
   else customMap[network] = kept;
   writeMap(CUSTOM_KEY, customMap);
 }
+
 /**
  * Ordered candidates for the Settings list and for probing: everything we know
- * about - curated verified, then anything the user added, then curated entries we
- * could not verify. `connect()` uses autoCandidates instead, which omits the dead
- * ones.
+ * about — curated verified, then anything the user added, then curated entries
+ * we could not verify. `connect()` uses {@link autoCandidates} instead, which
+ * omits the dead ones.
  */
 export function candidateServers(
   network: NetworkName,
@@ -483,13 +517,13 @@ export function candidateServers(
 
 /**
  * Endpoints worth trying automatically, in order: the user's explicit choice
- * (they may have picked a host we consider unverified), then the curated verified
- * endpoints, then anything the user added themselves.
+ * (they may have picked a host we consider unverified), then the curated
+ * verified endpoints, then anything the user added themselves.
  *
  * If a network has NO verified curated endpoint at all the whole list is used,
- * because a slow failure is better than refusing to try. With testnet removed that
- * branch is effectively unreachable today, but it keeps the behaviour sane if every
- * curated endpoint on a network is ever downgraded at once.
+ * because a slow failure is better than refusing to try. With testnet removed
+ * that branch is effectively unreachable today, but it keeps the behaviour sane
+ * if every curated endpoint on a network is ever downgraded at once.
  *
  * User-added endpoints sit AFTER the curated ones on purpose: a server the user
  * has not activated in Settings is a fallback, not the default, and a dead custom
@@ -516,16 +550,22 @@ export function autoCandidates(
   return [preferred, ...pool.filter((u) => u !== preferred)];
 }
 
+/** Whether `endpoint` is run by the default operator, that of the first built-in server. No such server: false. */
+export function isDefaultOperator(network: NetworkName, endpoint: string): boolean {
+  const defaultOperator = SERVERS[network][0]?.operator;
+  return defaultOperator !== undefined && findServer(network, endpoint)?.operator === defaultOperator;
+}
+
 /**
- * Endpoints run by a DIFFERENT operator than `endpoint` - the raw pool for an
+ * Endpoints run by a DIFFERENT operator than `endpoint` — the raw pool for an
  * independent cross-check. Verified endpoints are ordered first, but unverified
- * ones are included: a cross-check only compares chain heights, it never trusts the
- * peer data. Including them means the check can still detect disagreement when the
- * curated peers are offline. If every candidate is down the check simply returns
- * null and no warning is shown (better than a false alarm).
+ * ones are included: a cross-check only compares chain heights, it never trusts
+ * the peer's data. Including them means the check can still detect disagreement
+ * when the curated peers are offline. If every candidate is down the check simply
+ * returns null and no warning is shown (better than a false alarm).
  *
- * Note this returns *every* endpoint from those operators, so two hosts behind one
- * administrator both appear. Use {@link crossCheckCandidates} when you need
+ * Note this returns *every* endpoint from those operators, so two hosts behind
+ * one administrator both appear. Use {@link crossCheckCandidates} when you need
  * independent opinions rather than a list of alternatives.
  */
 export function independentServers(
@@ -544,25 +584,28 @@ export function independentServers(
 }
 
 /**
- * Up to `limit` peers for a tip cross-check, each from a DIFFERENT operator -
+ * Up to `limit` peers for a tip cross-check, each from a DIFFERENT operator —
  * different from the primary's and from each other's.
  *
  * Taking the first N of {@link independentServers} is not quorum, it is a list:
- * with `rxdexplorer.com` as the default primary, the first two candidates were both
- * radiant4people.com entries, so a failure on the first bought nothing on the second
- * - the same administrator simply answered twice. Deduping by operator makes the
- * second peer an actual second opinion, which is the whole point of the check
- * (security report MEDIUM-2).
+ * with `rxdexplorer.com` as the default primary, the first two candidates are
+ * both `radiant4people.com` entries, so a failure on the first bought nothing on
+ * the second — the same administrator simply answered twice. Deduping by operator
+ * makes the second peer an actual second opinion, which is the whole point of the
+ * check (security report MEDIUM-2).
  */
 export function crossCheckCandidates(
   network: NetworkName,
   endpoint: string,
   limit = 2,
 ): ServerEntry[] {
+  // With another operator chosen, the default operator (the maintainer's own
+  // server) is never asked: choosing another is how the README says to avoid it.
+  const avoid = isDefaultOperator(network, endpoint) ? undefined : SERVERS[network][0]?.operator;
   const picked: ServerEntry[] = [];
   const operators = new Set<string>();
   for (const entry of independentServers(network, endpoint)) {
-    if (operators.has(entry.operator)) continue;
+    if (entry.operator === avoid || operators.has(entry.operator)) continue;
     operators.add(entry.operator);
     picked.push(entry);
     if (picked.length >= limit) break;
@@ -572,13 +615,17 @@ export function crossCheckCandidates(
 
 /**
  * The user's chosen server is NOT a secret, so it lives outside the encrypted
- * vault - that way switching servers never requires the passphrase.
+ * vault — that way switching servers never requires the passphrase.
  */
 const PREFERRED_KEY = "rxd.wallet.preferredServer";
 
 export function getPreferredServer(): string | null {
   try {
-    return getItem(PREFERRED_KEY);
+    const stored = getItem(PREFERRED_KEY);
+    if (!stored) return null;
+    // Storage is not trusted: re-validated like the server lists.
+    const parsed = parseServerUrl(stored);
+    return "url" in parsed ? parsed.url : null;
   } catch {
     return null;
   }
@@ -589,6 +636,6 @@ export function setPreferredServer(url: string): void {
     if (url) setItem(PREFERRED_KEY, url);
     else removeItem(PREFERRED_KEY);
   } catch {
-    /* storage may be unavailable */
+    /* storage may be unavailable in private mode */
   }
 }

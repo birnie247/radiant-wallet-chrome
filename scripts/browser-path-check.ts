@@ -9,16 +9,41 @@
  * Expected address for the standard BIP39 test vector at m/44'/512'/0'/0/0:
  *   18qiat9Kff5niCcincht6efD8HhFfzL1AJ
  */
-import { HDWallet, p2pkhScript, radiantjs, rxdToPhotons } from "@radiant-core/sdk";
 import {
+  HDWallet,
+  ftScript,
+  nftScript,
+  p2pkhScript,
+  packRef,
+  radiantjs,
+  rxdToPhotons,
+} from "@radiant-core/sdk";
+import type { ElectrumClient } from "@radiant-core/sdk";
+import {
+  FEE_TIERS,
+  broadcast,
   buildPayment,
+  checkAddress,
   connect,
+  describePayment,
+  maxSendable,
   crossCheckTip,
+  detectCoinType,
   scanWallet,
+  walletFor,
   MAX_TIP_DRIFT,
 } from "../src/lib/wallet";
 import { formatRxd, parseRxd } from "../src/lib/money";
+import { RECORD_PREFIX, paymentRecordStore } from "../src/lib/paymentRecordStore";
+import * as storage from "../src/lib/storage";
+import { earlierPaymentSent, forgetUnsettled, markUnsettled } from "../src/lib/unsettled";
 import type { ScanResult } from "../src/lib/wallet";
+import {
+  sendFtAmount,
+  sendWholeToken,
+  tokenScriptHashesFor,
+  type TokenBalance,
+} from "../src/lib/glyphs";
 
 const MNEMONIC =
   "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -27,6 +52,40 @@ let failures = 0;
 function check(label: string, ok: boolean, detail = "") {
   console.log(`${ok ? "  OK  " : "  FAIL"} ${label}${detail ? "  " + detail : ""}`);
   if (!ok) failures++;
+}
+
+/**
+ * chrome.storage.local over `store`, for the checks that must see what Chrome
+ * holds, or have it refuse. As in Chrome, a call is answered later, never within
+ * the call, and every change is announced to the page.
+ */
+function chromeStorageOver(store: Map<string, string>) {
+  type Changes = Record<string, { newValue?: string }>;
+  const listeners: ((changes: Changes, area: string) => void)[] = [];
+  const change = async (changes: Changes) => {
+    await null;
+    for (const [key, { newValue }] of Object.entries(changes)) {
+      if (newValue === undefined) store.delete(key);
+      else store.set(key, newValue);
+    }
+    for (const listener of listeners) listener(changes, "local");
+  };
+  const local = {
+    get: async () => Object.fromEntries(store),
+    set: (items: Record<string, string>) =>
+      change(Object.fromEntries(Object.entries(items).map(([key, newValue]) => [key, { newValue }]))),
+    remove: (key: string) => change({ [key]: {} }),
+    clear: () => change(Object.fromEntries([...store.keys()].map((key) => [key, {}]))),
+  };
+  const onChanged = { addListener: (listener: (typeof listeners)[number]) => void listeners.push(listener) };
+  return { storage: { local, onChanged } };
+}
+
+/** The popup opening on `chrome`: the storage module reads what it holds. */
+async function openOn(chrome: unknown): Promise<void> {
+  (globalThis as unknown as { chrome?: unknown }).chrome = chrome;
+  storage.__resetForTests();
+  await storage.hydrate();
 }
 
 // 1. Deterministic derivation through the browser hasher.
@@ -39,9 +98,9 @@ check(
   k0.address,
 );
 
-// 1b. The v1 ("legacy") seed path: same phrase, coin type 0. Onboarding exposes
-//     this as the "This is a v1 seed" checkbox, so a regression here means a
-//     restored old wallet shows an empty balance.
+// 1b. The v1 ("legacy") seed path: same phrase, coin type 0. Restore now
+//     detects this automatically and Settings can switch it, so a regression
+//     here means an old wallet shows an empty balance with no way to fix it.
 check(
   "default coin type is Radiant's 512",
   wallet.coinType === 512,
@@ -49,14 +108,15 @@ check(
 );
 const legacy = HDWallet.fromMnemonic(MNEMONIC, { network: "mainnet", coinType: 0 });
 const l0 = legacy.deriveKey(0);
-check("v1 seed derives at m/44'/0'/0'/0/0", l0.path === "m/44'/0'/0'/0/0", l0.path);
+check("pre-512 seed derives at m/44'/0'/0'/0/0", l0.path === "m/44'/0'/0'/0/0", l0.path);
 check(
   "v1 and v2 addresses are different for the same phrase",
   l0.address !== k0.address,
   l0.address,
 );
-// The published address for the BIP39 test vector at m/44'/0'/0'/0/0, so this
-// checks the derivation against an outside reference, not just against our output.
+// This is the published address for the BIP39 test vector at m/44'/0'/0'/0/0,
+// so it checks the derivation against an outside reference and not just against
+// our own output.
 check(
   "v1 address matches the known m/44'/0' vector",
   l0.address === "1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA",
@@ -68,6 +128,165 @@ check(
     p2pkhScript(l0.address).startsWith("76a914"),
   l0.address,
 );
+
+// 1c. Coin-type auto-detection (restore) — the "my funds are gone" bug.
+//     A phrase carries no marker saying which BIP44 set it belongs to, so the
+//     only way to tell an old wallet from a new one is to ask the chain. The
+//     change-chain cases matter: a wallet that has only ever SENT keeps its
+//     remaining funds on …/1/i, so probing the receive chain alone would call a
+//     funded seed empty.
+{
+  const legacyAddrs = [0, 1].flatMap((change) =>
+    legacy.deriveRange(0, 20, change).map((k) => k.address),
+  );
+  const currentAddrs = [0, 1].flatMap((change) =>
+    wallet.deriveRange(0, 20, change).map((k) => k.address),
+  );
+
+  const clientFor = (withHistory: Iterable<string>) => {
+    const has = new Set(withHistory);
+    return {
+      getHistory: async (address: string) =>
+        has.has(address) ? [{ tx_hash: "aa".repeat(32), height: 1 }] : [],
+    } as never;
+  };
+
+  const legacyGuess = await detectCoinType(
+    clientFor([legacyAddrs[0]]),
+    MNEMONIC,
+    "mainnet",
+  );
+  check(
+    "detects a pre-512 seed from its receive chain",
+    legacyGuess.coinType === 0 && !legacyGuess.inconclusive,
+    JSON.stringify(legacyGuess.hits),
+  );
+
+  // legacyAddrs[20] is m/44'/0'/0'/1/0 — the CHANGE chain, index 0.
+  const changeOnly = await detectCoinType(
+    clientFor([legacyAddrs[20]]),
+    MNEMONIC,
+    "mainnet",
+  );
+  check(
+    "detects a pre-512 seed funded only on its change chain",
+    changeOnly.coinType === 0,
+    JSON.stringify(changeOnly.hits),
+  );
+
+  const currentGuess = await detectCoinType(
+    clientFor([currentAddrs[0], currentAddrs[25]]),
+    MNEMONIC,
+    "mainnet",
+  );
+  check(
+    "keeps the current set when it holds the activity",
+    currentGuess.coinType === 512,
+    JSON.stringify(currentGuess.hits),
+  );
+
+  const empty = await detectCoinType(clientFor([]), MNEMONIC, "mainnet");
+  check(
+    "a fresh phrase stays on the current coin type",
+    empty.coinType === 512 && !empty.inconclusive,
+    JSON.stringify(empty.hits),
+  );
+
+  const offline = await detectCoinType(
+    {
+      getHistory: async () => {
+        throw new Error("offline");
+      },
+    } as never,
+    MNEMONIC,
+    "mainnet",
+  );
+  check(
+    "an unreachable server is inconclusive, never 'empty'",
+    offline.inconclusive === true && offline.coinType === 512,
+  );
+
+  // Bounded work, and BOTH chains of BOTH sets: 4 × DETECT_ADDRESSES lookups.
+  const probed: string[] = [];
+  await detectCoinType(
+    {
+      getHistory: async (address: string) => {
+        probed.push(address);
+        return [];
+      },
+    } as never,
+    MNEMONIC,
+    "mainnet",
+  );
+  const sawAll = [0, 1].every(
+    (change) =>
+      probed.includes(wallet.deriveKey(0, change).address) &&
+      probed.includes(legacy.deriveKey(0, change).address),
+  );
+  check(
+    "probes the change chain of both sets, 80 lookups",
+    probed.length === 80 && sawAll,
+    `${probed.length} address(es)`,
+  );
+
+  // Review Minor: a probe where only some requests were answered reported "no
+  // activity", and nothing bounded how long it could take.
+  let calls = 0;
+  const flaky = await detectCoinType(
+    {
+      getHistory: async () => {
+        calls++;
+        if (calls % 2) throw new Error("dropped");
+        return [];
+      },
+    } as never,
+    MNEMONIC,
+    "mainnet",
+  );
+  check("a probe with unanswered requests is inconclusive", flaky.inconclusive);
+  const startedProbe = Date.now();
+  const stalled = await detectCoinType(
+    { getHistory: () => new Promise(() => undefined) } as never,
+    MNEMONIC,
+    "mainnet",
+    { timeoutMs: 300 },
+  );
+  check(
+    "a probe that does not finish in time is inconclusive",
+    stalled.inconclusive && Date.now() - startedProbe < 3_000,
+    `${Date.now() - startedProbe}ms`,
+  );
+}
+
+// 1d. A BIP39 passphrase and an account other than 0 (review Minor: restore
+//     ignored both, so wallets made with them looked empty).
+{
+  const base = { mnemonic: MNEMONIC, network: "mainnet" as const, server: "", label: "", createdAt: 1 };
+  const plain = walletFor(base).deriveKey(0).address;
+  check("no BIP39 passphrase or account: the wallet as before", plain === "18qiat9Kff5niCcincht6efD8HhFfzL1AJ", plain);
+  const extended = walletFor({ ...base, bip39Passphrase: "TREZOR" }).deriveKey(0).address;
+  check(
+    "a BIP39 passphrase derives its own wallet",
+    extended !== plain &&
+      extended === HDWallet.fromMnemonic(MNEMONIC, { network: "mainnet", passphrase: "TREZOR" }).deriveKey(0).address,
+    extended,
+  );
+  const second = walletFor({ ...base, account: 1 }).deriveKey(0);
+  check("account 1 derives under m/44'/512'/1'", second.path.startsWith("m/44'/512'/1'") && second.address !== plain, second.path);
+  const asked: string[] = [];
+  await detectCoinType(
+    {
+      getHistory: async (address: string) => {
+        asked.push(address);
+        return [];
+      },
+    } as never,
+    MNEMONIC,
+    "mainnet",
+    { bip39Passphrase: "TREZOR" },
+  );
+  check("the restore probe asks about that wallet's addresses", asked.includes(extended) && !asked.includes(plain));
+}
 
 // 2. CSPRNG (Web Crypto path) — must produce a fresh 12-word mnemonic.
 const generated = HDWallet.generateMnemonic();
@@ -94,6 +313,33 @@ try {
   rejected = true;
 }
 check("rejects >8 decimals", rejected);
+
+// 3b. Comma-decimal keyboards type "," for the decimal key (review M1). The
+//     parser used to drop every comma as a thousands separator, so "0,5" sent
+//     5 RXD. Reading a lone comma as the decimal point can only ever give the
+//     smaller of the two readings.
+{
+  const parsed = (text: string) => {
+    try {
+      return String(parseRxd(text));
+    } catch (e) {
+      return "error: " + (e as Error).message;
+    }
+  };
+  check('"0,5" is 0.5 RXD', parsed("0,5") === "50000000", parsed("0,5"));
+  check('"1,25" is 1.25 RXD', parsed("1,25") === "125000000", parsed("1,25"));
+  check('"1,000" is 1 RXD, never 1000', parsed("1,000") === "100000000", parsed("1,000"));
+  check(
+    "thousands separators are refused",
+    parsed("1,000,000").startsWith("error"),
+    parsed("1,000,000"),
+  );
+  check(
+    "a comma and a dot together are refused",
+    parsed("1,000.5").startsWith("error"),
+    parsed("1,000.5"),
+  );
+}
 
 // 4. Sign a transaction end-to-end (this exercises BufferWriter + assert).
 const scan: ScanResult = {
@@ -148,6 +394,597 @@ const pubHex = tx.inputs[0].script.chunks[1]?.buf
   ? Buffer.from(tx.inputs[0].script.chunks[1].buf).toString("hex")
   : "";
 check("signing pubkey is ours", pubHex === k0.publicKey);
+
+// 4b. Destinations are mainnet P2PKH only (review C1).
+//     The SDK's p2pkhScript ignores the address type, so a `3…` (P2SH) address
+//     came back as a P2PKH script on the script hash. No key matches that hash,
+//     so the payment burned. Bitcoin uses the same prefixes, so a Bitcoin `3…`
+//     address pasted by mistake took this path, for RXD and for tokens.
+{
+  // Version bytes checked independently with Base58Check.decode.
+  const P2SH = "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy"; // 0x05: mainnet P2SH
+  const TESTNET_P2PKH = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn"; // 0x6f
+  const TESTNET_P2SH = "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc"; // 0xc4
+  const errorOf = (address: string) => {
+    const result = checkAddress(address);
+    return result.ok ? "" : result.error;
+  };
+  const badChecksum = k0.address.slice(0, -1) + (k0.address.endsWith("J") ? "K" : "J");
+
+  check("a mainnet P2PKH destination is accepted", checkAddress(k0.address).ok);
+  check(
+    "a P2SH (3…) destination is refused",
+    errorOf(P2SH).includes("P2PKH only"),
+    errorOf(P2SH) || "accepted",
+  );
+  check(
+    "a testnet P2PKH destination is refused",
+    errorOf(TESTNET_P2PKH).includes("testnet"),
+    errorOf(TESTNET_P2PKH) || "accepted",
+  );
+  check(
+    "a testnet P2SH destination is refused",
+    errorOf(TESTNET_P2SH) !== "",
+    errorOf(TESTNET_P2SH) || "accepted",
+  );
+  check(
+    "a bad checksum is refused",
+    errorOf(badChecksum).includes("checksum"),
+    errorOf(badChecksum) || "accepted",
+  );
+
+  let paymentError = "";
+  try {
+    buildPayment({ scan, to: P2SH, amount: rxdToPhotons("0.25"), network: "mainnet" });
+  } catch (e) {
+    paymentError = (e as Error).message;
+  }
+  check(
+    "buildPayment refuses a P2SH destination",
+    paymentError.includes("P2PKH only"),
+    paymentError || "built a payment",
+  );
+
+  // Token sends broadcast inside the SDK, so they must refuse before that.
+  const broadcasts: string[] = [];
+  const client = {
+    broadcastTx: async (hex: string) => {
+      broadcasts.push(hex);
+      return "00".repeat(32);
+    },
+  } as never;
+  const tokenTxid = "c3".repeat(32);
+  const ref = packRef(tokenTxid, 0);
+  const owner = {
+    ref,
+    refDisplay: `${tokenTxid}:0`,
+    ownerAddress: k0.address,
+    ownerWif: k0.wif,
+    ownerIndex: 0,
+    ownerChange: 0,
+  };
+  const nft: TokenBalance = {
+    ref,
+    refDisplay: owner.refDisplay,
+    kind: "nft",
+    amount: 1n,
+    lockedPhotons: 10_000n,
+    utxos: [
+      {
+        ...owner,
+        txid: "c4".repeat(32),
+        vout: 0,
+        value: 10_000n,
+        script: nftScript(k0.address, ref),
+        kind: "nft",
+      },
+    ],
+  };
+  const ft: TokenBalance = {
+    ref,
+    refDisplay: owner.refDisplay,
+    kind: "ft",
+    amount: 5_000n,
+    lockedPhotons: 5_000n,
+    utxos: [
+      {
+        ...owner,
+        txid: "c5".repeat(32),
+        vout: 0,
+        value: 5_000n,
+        script: ftScript(k0.address, ref),
+        kind: "ft",
+      },
+    ],
+  };
+  const refusal = async (send: () => Promise<unknown>) => {
+    try {
+      await send();
+      return "";
+    } catch (e) {
+      return (e as Error).message;
+    }
+  };
+  const nftError = await refusal(() =>
+    sendWholeToken({ client, scan, token: nft, to: P2SH }),
+  );
+  const ftError = await refusal(() =>
+    sendFtAmount({ client, scan, token: ft, to: P2SH, amount: 2_000n }),
+  );
+  check("an NFT send to a P2SH address is refused", nftError.includes("P2PKH only"), nftError || "sent");
+  check("an FT send to a P2SH address is refused", ftError.includes("P2PKH only"), ftError || "sent");
+  check(
+    "nothing was broadcast to the P2SH address",
+    broadcasts.length === 0,
+    `${broadcasts.length} broadcast(s)`,
+  );
+}
+
+// 4c. Every fee tier the send screens offer must build (review M4). The SDK
+//     refuses a fee above 24,000 photons/byte as a likely units mistake, so
+//     25k and 50k tiers could never send.
+for (const tier of FEE_TIERS) {
+  let error = "";
+  try {
+    buildPayment({
+      scan,
+      to: wallet.deriveKey(5).address,
+      amount: rxdToPhotons("0.25"),
+      feeRate: tier.rate,
+      network: "mainnet",
+    });
+  } catch (e) {
+    error = (e as Error).message;
+  }
+  check(`the "${tier.label}" fee tier builds a payment`, error === "", error.slice(0, 90));
+}
+
+// 4d. Max empties the wallet (review M5). Coin selection keeps headroom for a
+//     change output, so the old Max never fitted: these three wallets all got
+//     "Nothing spendable". Max is every spendable output in, one output out.
+{
+  const utxo = (seed: string, rxd: string) => ({
+    txid: seed.repeat(32),
+    vout: 0,
+    value: rxdToPhotons(rxd),
+    script: p2pkhScript(k0.address),
+    height: 400_000,
+    ownerAddress: k0.address,
+    ownerWif: k0.wif,
+    ownerIndex: 0,
+    ownerChange: 0,
+  });
+  const wallets: [string, ScanResult["utxos"]][] = [
+    ["one 10 RXD output", [utxo("d1", "10")]],
+    ["five 2 RXD outputs", ["d2", "d3", "d4", "d5", "d6"].map((s) => utxo(s, "2"))],
+    ["one 0.05 RXD output", [utxo("d7", "0.05")]],
+  ];
+  for (const [name, utxos] of wallets) {
+    const total = utxos.reduce((sum, u) => sum + u.value, 0n);
+    const full: ScanResult = { ...scan, utxos, confirmed: total, total };
+    for (const tier of FEE_TIERS) {
+      const max = maxSendable(full, tier.rate);
+      let ok = false;
+      let detail = "";
+      try {
+        const sweep = buildPayment({
+          scan: full,
+          to: wallet.deriveKey(5).address,
+          amount: max,
+          feeRate: tier.rate,
+          network: "mainnet",
+        });
+        const outputs = new radiantjs.Transaction(sweep.hex).outputs.length;
+        const bytes = BigInt(sweep.hex.length / 2);
+        ok =
+          sweep.inputsUsed === utxos.length &&
+          outputs === 1 &&
+          max + sweep.fee === total &&
+          sweep.fee >= bytes * tier.rate;
+        detail = `max ${max}, fee ${sweep.fee} for ${bytes} bytes, ${outputs} output(s)`;
+      } catch (e) {
+        detail = `max ${max}: ${(e as Error).message.slice(0, 70)}`;
+      }
+      check(`Max empties a wallet with ${name} (${tier.label})`, ok, detail);
+    }
+  }
+}
+
+// 4e. More than 200 used addresses on a chain (review M3). Every send uses a
+//     change address, and the scan stopped at index 199 but handed out 200 as
+//     the next change address, so change from then on never showed up.
+{
+  const usedChange = wallet.deriveRange(0, 205, 1).map((k) => k.address);
+  const used = new Set(usedChange);
+  const funded = usedChange[202];
+  const client = {
+    getHistory: async (address: string) =>
+      used.has(address) ? [{ tx_hash: "e1".repeat(32), height: 1 }] : [],
+    listUnspent: async (address: string) =>
+      address === funded
+        ? [
+            {
+              txid: "e1".repeat(32),
+              vout: 0,
+              value: rxdToPhotons("5"),
+              height: 1,
+              script: p2pkhScript(address),
+            },
+          ]
+        : [],
+  } as never;
+  const result = await scanWallet(client, wallet);
+  check(
+    "funds past the 200th change address are found",
+    result.total === rxdToPhotons("5"),
+    `${formatRxd(result.total)} RXD`,
+  );
+  check(
+    "the next change address is the first unused one, and was scanned",
+    result.nextChange.index === 205 &&
+      result.addresses.some((a) => a.key.address === result.nextChange.address && !a.used),
+    `index ${result.nextChange.index}`,
+  );
+}
+
+// 4f. A failed request must fail the scan (review N3). Errors read as "no
+//     history" and "no coins", so a server that dropped mid-scan made the
+//     wallet look empty and offered a used address again.
+{
+  const used0 = wallet.deriveKey(0).address;
+  const dropping = (what: "history" | "coins") =>
+    ({
+      getHistory: async (addressOrHash: string) => {
+        if (what === "history" && addressOrHash === used0) throw new Error("server dropped");
+        return addressOrHash === used0 ? [{ tx_hash: "e2".repeat(32), height: 1 }] : [];
+      },
+      listUnspent: async () => {
+        if (what === "coins") throw new Error("server dropped");
+        return [];
+      },
+    }) as never;
+  const outcome = (client: never) =>
+    scanWallet(client, wallet).then(
+      () => "the scan went through",
+      (e) => (e as Error).message,
+    );
+  const historyOutcome = await outcome(dropping("history"));
+  const coinsOutcome = await outcome(dropping("coins"));
+  check("a failed history request fails the scan", historyOutcome === "server dropped", historyOutcome);
+  check("a failed coin listing fails the scan", coinsOutcome === "server dropped", coinsOutcome);
+}
+
+// 4g. A token on an address with no RXD history is activity (review T1). Token
+//     outputs are indexed under their own script hashes, so a token sent to the
+//     Receive screen's address stayed invisible and the address was offered
+//     again.
+{
+  const fresh = wallet.deriveKey(0);
+  const nftHash = tokenScriptHashesFor(fresh.address)[0].hash;
+  const client = {
+    getHistory: async (addressOrHash: string) =>
+      addressOrHash === nftHash ? [{ tx_hash: "e3".repeat(32), height: 1 }] : [],
+    listUnspent: async () => [],
+  } as never;
+  const result = await scanWallet(client, wallet);
+  check(
+    "an address holding only a token counts as used",
+    result.addresses.some((a) => a.key.address === fresh.address && a.used),
+  );
+  check(
+    "the next receive address moves past it",
+    result.nextReceive.index === 1,
+    `index ${result.nextReceive.index}`,
+  );
+}
+
+// 4h. The plan's change is the change output the transaction pays (review
+//     Minor): it used to be coin selection's estimate.
+{
+  const changeScript = p2pkhScript(scan.nextChange.address);
+  const changeOut = new radiantjs.Transaction(plan.hex).outputs.find(
+    (o: { script: { toHex(): string } }) => o.script.toHex() === changeScript,
+  );
+  const built = changeOut ? BigInt(changeOut.satoshis) : -1n;
+  check("the plan's change is the change output built", plan.change === built, `${plan.change} vs ${built}`);
+}
+
+// 4i. A broadcast's answer is checked (review Minor). The server's txid must be
+//     ours; the node's "already in block chain" means the payment is out; and a
+//     failure says which transaction may have gone out anyway.
+{
+  const answering = (result: unknown) =>
+    ({ broadcastTx: async () => result }) as unknown as ElectrumClient;
+  const failing = (message: string) =>
+    ({
+      broadcastTx: async () => {
+        throw new Error(message);
+      },
+    }) as unknown as ElectrumClient;
+  const outcome = async (client: ElectrumClient) => {
+    try {
+      return { txid: await broadcast(client, plan), error: undefined };
+    } catch (e) {
+      return { txid: "", error: e as Error & { txid?: string } };
+    }
+  };
+  check("the server's own txid is accepted", (await outcome(answering(plan.txid))).txid === plan.txid);
+  const other = await outcome(answering("ff".repeat(32)));
+  check(
+    "another txid from the server is an error",
+    other.error?.message.includes("ff".repeat(32)) === true,
+    other.error?.message ?? "accepted",
+  );
+  const inChain = await outcome(
+    failing(
+      "daemon error: the transaction was rejected by network rules.\n\ntransaction already in block chain",
+    ),
+  );
+  check("'already in block chain' means it went out", inChain.txid === plan.txid, inChain.error?.message);
+  const lost = await outcome(failing("request timed out"));
+  check("a failed broadcast names the transaction that may be out", lost.error?.txid === plan.txid);
+}
+
+// 4j. A payment whose broadcast failed is checked before another is built
+//     (review Minor: "Review" again after the next poll paid twice).
+//     The record is kept in chrome.storage.local here (paymentRecordStore.ts),
+//     so `store` is what Chrome holds, and a restart is the popup opening on it.
+{
+  const unknownTx =
+    "daemon error: DaemonError({'code': -5, 'message': 'No such mempool or blockchain transaction. Use gettransaction for wallet transactions.'})";
+  const server = (answer: () => Promise<unknown>) => ({ request: answer }) as unknown as ElectrumClient;
+  const has = server(async () => plan.hex);
+  const never = server(async () => {
+    throw new Error(unknownTx);
+  });
+  const down = server(async () => {
+    throw new Error("request timed out");
+  });
+  const forged = server(async () => "00");
+  const settle = async (client: ElectrumClient, owner = wallet) => {
+    try {
+      return { sent: await earlierPaymentSent(client, owner), error: "" };
+    } catch (e) {
+      return { sent: null, error: (e as Error).message };
+    }
+  };
+  const store = new Map<string, string>();
+  const browser = chromeStorageOver(store);
+  await openOn(browser);
+  /** No payment to ask about, and no error either. */
+  const nothingToAsk = async (owner = wallet) => {
+    const { sent, error } = await settle(has, owner);
+    return sent === null && error === "";
+  };
+  check("with nothing unsettled there is nothing to check", await nothingToAsk());
+  await markUnsettled(wallet, plan.txid);
+  check("no answer about it is an error, and it stays unsettled", (await settle(down)).error !== "");
+  check("a copy that does not hash to it is not taken as sent", (await settle(forged)).error !== "");
+  check("the server has it: it went out", (await settle(has)).sent === plan.txid);
+  check("and it stays unsettled until the user was told", (await settle(has)).sent === plan.txid);
+  await forgetUnsettled(wallet, "ff".repeat(32));
+  check("forgetting another payment leaves it", (await settle(has)).sent === plan.txid);
+  await forgetUnsettled(wallet, plan.txid);
+  check("once forgotten, it is settled", await nothingToAsk());
+  await markUnsettled(wallet, plan.txid);
+  const unseen = await settle(never);
+  check("the server never saw it: another may be built", unseen.sent === null && unseen.error === "", unseen.error);
+  check("and it is settled", await nothingToAsk());
+
+  // The user left while it was asked about, and a later payment was lost before the answer.
+  const later = "ee".repeat(32);
+  await markUnsettled(wallet, plan.txid);
+  await settle(
+    server(async () => {
+      await markUnsettled(wallet, later);
+      throw new Error(unknownTx);
+    }),
+  );
+  check("a late answer about one payment does not drop the next", (await settle(down)).error !== "");
+  await forgetUnsettled(wallet, later);
+
+  // What a lock or a restart leaves is only what is stored.
+  const key = `rxd.wallet.unsettled.mainnet.${wallet.deriveKey(0).address}`;
+  await markUnsettled(wallet, plan.txid);
+  check("its txid is stored, by network and first address, and nothing else", JSON.stringify([...store]) === JSON.stringify([[key, plan.txid]]), JSON.stringify([...store]));
+  check("another address set does not see it", await nothingToAsk(legacy));
+  check("nor does the other network", await nothingToAsk(HDWallet.fromMnemonic(MNEMONIC, { network: "testnet" })));
+  await forgetUnsettled(wallet, plan.txid);
+  check("forgetting it clears the storage", store.size === 0);
+  store.set(key, plan.txid);
+  await openOn(browser);
+  check("a stored one is asked about after a restart", (await settle(has)).sent === plan.txid);
+  for (const garbage of ["", "null", plan.txid.slice(1), `${plan.txid}0`, "zz".repeat(32), ` ${plan.txid}`, `${plan.txid}\n`, plan.txid.toUpperCase()]) {
+    store.set(key, garbage);
+    await openOn(browser);
+    const read = await settle(down);
+    check(`a stored "${garbage.slice(0, 8)}" of ${garbage.length} characters is no record`, read.sent === null && read.error === "", read.error);
+  }
+  store.clear();
+  await openOn(browser);
+  await markUnsettled(wallet, plan.txid);
+  await browser.storage.local.set({ [key]: later }); // a newer payment's, written meanwhile by another page
+  await forgetUnsettled(wallet, plan.txid);
+  check("forgetting a payment late leaves a newer one's stored record", store.get(key) === later);
+  store.clear();
+  // Two wallets' records, and something else the extension stored.
+  const otherKey = `${RECORD_PREFIX}mainnet.${legacy.deriveKey(0).address}`;
+  for (const k of [key, otherKey, "rxd.watch.list"]) store.set(k, later);
+  await openOn(browser);
+  await paymentRecordStore.clear();
+  check(
+    "clearing the records leaves everything else",
+    [...store.keys()].join() === "rxd.watch.list" && storage.keysWithPrefix("").join() === "rxd.watch.list",
+    [...store.keys()].join(),
+  );
+  const refuse = async () => {
+    throw new Error("quota");
+  };
+  await openOn({ storage: { local: { get: async () => ({}), set: refuse, remove: refuse } } });
+  await markUnsettled(wallet, plan.txid);
+  check("storage that cannot be used does not lose it for this session", (await settle(has)).sent === plan.txid);
+  await forgetUnsettled(wallet, plan.txid);
+  // Android's "storage that cannot be read is an error" has no counterpart: a
+  // record is read from the storage module's copy, which cannot fail. What can
+  // fail is the write, and the record store says so (extension only, as is the
+  // rest of this section).
+  const refused = await paymentRecordStore.set(key, plan.txid).then(
+    () => "",
+    (e: Error) => e.message,
+  );
+  check("a write that chrome.storage refuses makes the record store's set reject", refused === "quota", refused || "resolved");
+
+  // The vault is written the same way: a wallet Chrome did not take must not
+  // look saved, here or after the popup is opened again.
+  const vaultLib = await import("../src/lib/vault");
+  const unsaved = await vaultLib
+    .saveVault("correct horse battery", { mnemonic: "test test test", network: "mainnet", server: "", label: "t", createdAt: 1 })
+    .then(
+      () => "",
+      (e: Error) => e.message,
+    );
+  check("a vault that chrome.storage refuses is not reported as saved", unsaved === "quota", unsaved || "resolved");
+  check("and no wallet is there afterwards", !vaultLib.hasVault());
+
+  // A record is Chrome's before set resolves, so a popup closed right after the
+  // broadcast has not lost it.
+  store.clear();
+  await openOn(browser);
+  const write = browser.storage.local.set;
+  let letThrough = () => {};
+  browser.storage.local.set = (items) =>
+    new Promise<void>((resolve) => {
+      letThrough = () => void write(items).then(resolve);
+    });
+  let resolved = false;
+  const writing = paymentRecordStore.set(key, plan.txid).then(() => {
+    resolved = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const early = resolved;
+  letThrough();
+  await writing;
+  browser.storage.local.set = write;
+  check(
+    "the record store's set resolves only after chrome.storage's has",
+    !early && resolved && store.get(key) === plan.txid,
+    early ? "resolved before the write" : "",
+  );
+  await paymentRecordStore.removeIf(key, later);
+  check(
+    "removeIf leaves a different value in place",
+    store.get(key) === plan.txid && (await paymentRecordStore.get(key)) === plan.txid,
+    String(store.get(key)),
+  );
+
+  // Deleting the wallet (clearAll) leaves nothing, in the page or in Chrome.
+  store.set("rxd.wallet.vault.v1", "x");
+  await openOn(browser);
+  const clear = browser.storage.local.clear;
+  let cleared = 0;
+  browser.storage.local.clear = () => {
+    cleared++;
+    return clear();
+  };
+  const clearing = storage.clearAll();
+  const emptiedAtOnce = storage.keysWithPrefix("").length === 0; // before Chrome has answered
+  await clearing;
+  check(
+    "clearAll empties the storage module's copy and clears chrome.storage.local",
+    emptiedAtOnce && cleared === 1 && store.size === 0,
+    `${cleared} clear(s), ${store.size} key(s) left`,
+  );
+
+  delete (globalThis as unknown as { chrome?: unknown }).chrome;
+  storage.__resetForTests();
+}
+
+// 4k. The review sheet reads the signed transaction, not the form (review
+//     Minor), and knows which outputs come back to this wallet.
+{
+  const described = describePayment(plan, scan);
+  const [pay, back] = described.outputs;
+  check(
+    "the decoded payment pays the destination",
+    described.outputs.length === 2 &&
+      pay.address === wallet.deriveKey(5).address &&
+      pay.value === rxdToPhotons("0.25") &&
+      !pay.own,
+    JSON.stringify(described.outputs, (_, v) => (typeof v === "bigint" ? v.toString() : v)),
+  );
+  check(
+    "and returns the change to the wallet",
+    back.address === scan.nextChange.address && back.value === plan.change && back.own,
+  );
+  check("the fee is inputs minus outputs", described.fee === plan.fee);
+  const toSelf = buildPayment({
+    scan,
+    to: k0.address,
+    amount: rxdToPhotons("0.25"),
+    network: "mainnet",
+  });
+  check("a payment to the wallet's own address is marked as such", describePayment(toSelf, scan).outputs[0].own);
+}
+
+// 4l. Every input of a payment satisfies its locking script in radiantjs's
+//     interpreter, as a node would check it (review Minor: check-multisign.mjs
+//     only compared public keys). Three inputs, three addresses, three keys.
+{
+  const { Interpreter } = radiantjs.Script;
+  const flags =
+    Interpreter.SCRIPT_ENABLE_SIGHASH_FORKID |
+    Interpreter.SCRIPT_VERIFY_STRICTENC |
+    Interpreter.SCRIPT_VERIFY_DERSIG |
+    Interpreter.SCRIPT_VERIFY_LOW_S |
+    Interpreter.SCRIPT_VERIFY_NULLFAIL |
+    Interpreter.SCRIPT_VERIFY_SIGPUSHONLY |
+    Interpreter.SCRIPT_VERIFY_MINIMALDATA;
+  const keys = [0, 1, 2].map((i) => wallet.deriveKey(i));
+  const threeScan: ScanResult = {
+    ...scan,
+    addresses: keys.map((key) => ({ key, used: true, change: 0 })),
+    utxos: keys.map((key, i) => ({
+      txid: `b${i}`.repeat(32),
+      vout: i,
+      value: rxdToPhotons("0.4"),
+      script: p2pkhScript(key.address),
+      height: 400_000,
+      ownerAddress: key.address,
+      ownerWif: key.wif,
+      ownerIndex: key.index,
+      ownerChange: 0,
+    })),
+    confirmed: rxdToPhotons("1.2"),
+    total: rxdToPhotons("1.2"),
+  };
+  const paid = buildPayment({
+    scan: threeScan,
+    to: wallet.deriveKey(5).address,
+    amount: rxdToPhotons("1"),
+    network: "mainnet",
+  });
+  const signed = new radiantjs.Transaction(paid.hex);
+  const verifies = (n: number, delta: bigint) => {
+    const input = signed.inputs[n];
+    const utxo = threeScan.utxos.find(
+      (u) => u.txid === Buffer.from(input.prevTxId).toString("hex") && u.vout === input.outputIndex,
+    );
+    if (!utxo) return false;
+    return new Interpreter().verify(
+      input.script,
+      radiantjs.Script.fromHex(utxo.script),
+      signed,
+      n,
+      flags,
+      new radiantjs.crypto.BN((utxo.value + delta).toString()),
+    );
+  };
+  check(
+    "all three inputs verify in the script interpreter",
+    signed.inputs.length === 3 && [0, 1, 2].every((n) => verifies(n, 0n)),
+  );
+  check("an input valued one photon off does not", !verifies(0, -1n));
+}
 
 // 5. Optional live integration: exercise the app's OWN networking code
 //    (`connect` failover + `scanWallet` gap-limit discovery) against mainnet.
@@ -253,13 +1090,31 @@ if (process.argv.includes("--live")) {
   const ours = wallet.deriveKey(0);
   const change = wallet.deriveKey(0, 1);
 
+  // tx0: foreign -> foreign, so the receive below spends a real transaction
+  // whose body can be checked against its txid.
+  const grand = buildTx({
+    address: foreignKey.address,
+    wif: foreignKey.wif,
+    inputs: [
+      {
+        txid: "ab".repeat(32),
+        vout: 0,
+        value: rxdToPhotons("3"),
+        script: p2pkh(foreignKey.address),
+      },
+    ],
+    outputs: [{ script: p2pkh(foreignKey.address), value: rxdToPhotons("2") }],
+    feeRate: 10_000n,
+    network: "mainnet",
+  });
+
   // tx1: foreign -> us, 1 RXD.  (a receive)
   const funding = buildTx({
     address: foreignKey.address,
     wif: foreignKey.wif,
     inputs: [
       {
-        txid: "ab".repeat(32),
+        txid: grand.txid,
         vout: 0,
         value: rxdToPhotons("2"),
         script: p2pkh(foreignKey.address),
@@ -306,6 +1161,7 @@ if (process.argv.includes("--live")) {
           ]
         : [],
     getTransaction: async (txid: string) => {
+      if (txid === grand.txid) return grand.hex;
       if (txid === funding.txid) return funding.hex;
       if (txid === spend.txid) return spend.hex;
       throw new Error("unknown tx " + txid);
@@ -361,9 +1217,182 @@ if (process.argv.includes("--live")) {
     "block time attached",
     incoming?.time === ts && outgoing?.time === ts,
   );
+
+  // A "✓ proven" row showed amounts from a body nobody checked (review N1). The
+  // proof covers the txid, so every body behind a row must hash to its txid.
+  check(
+    "rows whose bodies all hash to their txids are bound",
+    result.entries.length === 2 && result.entries.every((e) => e.bound === true),
+    result.entries.map((e) => String(e.bound)).join(", "),
+  );
+  const forgedTxid = "cd".repeat(32);
+  const lying = {
+    ...(stub as object),
+    getHistory: async (addr: string) =>
+      addr === ours.address
+        ? [
+            { tx_hash: forgedTxid, height: 102 },
+            { tx_hash: spend.txid, height: 101 },
+          ]
+        : [],
+    getTransaction: async (txid: string) => {
+      if (txid === forgedTxid) return funding.hex; // a real body, but another txid's
+      if (txid === spend.txid) return spend.hex;
+      if (txid === funding.txid) return grand.hex; // spend's previous transaction, forged
+      throw new Error("unknown tx " + txid);
+    },
+  } as never;
+  const lied = await loadHistory(
+    lying,
+    [
+      { key: ours, used: true, change: 0 },
+      { key: change, used: true, change: 1 },
+    ],
+    { limit: 10 },
+  );
+  check(
+    "a body that does not hash to its txid is refused",
+    !lied.entries.some((e) => e.txid === forgedTxid),
+    `${lied.entries.length} row(s)`,
+  );
+  const forgedPrev = lied.entries.find((e) => e.txid === spend.txid);
+  check(
+    "a row whose previous transaction was forged is not bound",
+    forgedPrev?.bound === false,
+    String(forgedPrev?.bound),
+  );
+
+  // Who a sent payment paid: the first ordinary address output that is not ours.
+  const other = foreign.deriveKey(1);
+  const token = (address: string) => ftScript(address, packRef("ef".repeat(32), 0));
+  const paidTo = async (scripts: string[], spends = funding.txid, value = 1_000) => {
+    const tx = new radiantjs.Transaction();
+    tx.uncheckedAddInput(
+      new radiantjs.Transaction.Input({ prevTxId: spends, outputIndex: 0, script: radiantjs.Script.empty() }),
+    );
+    for (const script of scripts) {
+      tx.addOutput(new radiantjs.Transaction.Output({ script: radiantjs.Script.fromHex(script), satoshis: value }));
+    }
+    const { entries } = await loadHistory(
+      {
+        ...(stub as object),
+        getHistory: async (addr: string) => (addr === ours.address ? [{ tx_hash: tx.id, height: 102 }] : []),
+        getTransaction: async (txid: string) =>
+          txid === tx.id ? tx.uncheckedSerialize() : txid === funding.txid ? funding.hex : grand.hex,
+      } as never,
+      [
+        { key: ours, used: true, change: 0 },
+        { key: change, used: true, change: 1 },
+      ],
+    );
+    return `${entries[0]?.direction} ${entries[0]?.paidTo}`;
+  };
+  const [mine, theirs, others] = [change.address, foreignKey.address, other.address].map((a) => p2pkh(a));
+  for (const [what, got, want] of [
+    ["one outside address and change", await paidTo([theirs!, mine!]), `sent ${foreignKey.address}`],
+    ["change first", await paidTo([mine!, theirs!]), `sent ${foreignKey.address}`],
+    ["two outside addresses", await paidTo([others!, theirs!, mine!]), `sent ${other.address}`],
+    ["a token output and change", await paidTo([token(foreignKey.address), mine!]), "sent undefined"],
+    ["a script that is not an address", await paidTo(["6a0568656c6c6f", mine!]), "sent undefined"],
+    ["a script hash", await paidTo([`a914${"11".repeat(20)}87`, mine!]), "sent undefined"],
+    ["a payment received", await paidTo([mine!, theirs!], grand.txid), "received undefined"],
+    ["a payment to itself", await paidTo([mine!, theirs!], funding.txid, 100_000_000), "self undefined"],
+  ] as const) {
+    check(`who was paid: ${what}`, got === want, got);
+  }
 }
 
-// 7. Session policy: how long an unlock survives closing the popup.
+// 6b. History edge cases (review Minor): a failed tip request made the tip 0, so
+//     the cross-check showed every wallet 491,937 blocks away; and mempool rows
+//     at height -1 (an unconfirmed parent) sorted after every confirmed row and
+//     fell off the 25-row list.
+{
+  const { loadHistory } = await import("../src/lib/history");
+  const me = wallet.deriveKey(0);
+  const paying = (seed: number) => {
+    const tx = new radiantjs.Transaction();
+    tx.uncheckedAddInput(
+      new radiantjs.Transaction.Input({
+        prevTxId: seed.toString(16).padStart(64, "0"),
+        outputIndex: 0,
+        script: radiantjs.Script.empty(),
+      }),
+    );
+    tx.addOutput(
+      new radiantjs.Transaction.Output({
+        script: radiantjs.Script.fromHex(p2pkhScript(me.address)),
+        satoshis: 1_000 + seed,
+      }),
+    );
+    return { hex: tx.uncheckedSerialize() as string, txid: tx.id as string };
+  };
+  const txs = Array.from({ length: 32 }, (_, i) => paying(i + 1));
+  const rows = [
+    ...txs.slice(0, 30).map((t, i) => ({ tx_hash: t.txid, height: 480_000 + i })),
+    { tx_hash: txs[30].txid, height: -1 },
+    { tx_hash: txs[31].txid, height: 0 },
+  ];
+  const bodies = new Map(txs.map((t) => [t.txid, t.hex]));
+  const server = (tip: () => Promise<unknown>) =>
+    ({
+      getHistory: async () => rows,
+      getTransaction: async (txid: string) => {
+        const hex = bodies.get(txid);
+        if (!hex) throw new Error("unknown transaction");
+        return hex;
+      },
+      request: async (method: string) => {
+        if (method === "blockchain.headers.subscribe") return tip();
+        if (method === "blockchain.block.header") return "00".repeat(80);
+        throw new Error(`not served: ${method}`);
+      },
+    }) as never;
+  const addresses = [{ key: me, used: true, change: 0 }];
+  const listed = await loadHistory(server(async () => ({ height: 480_100 })), addresses, { limit: 25 });
+  const heights = listed.entries.map((e) => e.height);
+  check(
+    "both kinds of mempool row are listed first",
+    heights.length === 25 && heights[0] <= 0 && heights[1] <= 0 && heights.includes(-1),
+    heights.slice(0, 3).join(", "),
+  );
+  const noTip = await loadHistory(
+    server(async () => {
+      throw new Error("dropped");
+    }),
+    addresses,
+    { limit: 25 },
+  );
+  const last = listed.entries;
+  const reload = (methods: object) =>
+    loadHistory(Object.assign(server(async () => ({ height: 480_101 })), methods), addresses, { limit: 25, last });
+  const dropped = async () => {
+    throw new Error("dropped");
+  };
+  const unread = await reload({ getTransaction: dropped });
+  check(
+    "a reload that cannot read a payment keeps its last row, with the confirmations of now",
+    unread.entries.length === 25 &&
+      unread.entries.every((e, i) => {
+        const was = last[i]!;
+        return e.txid === was.txid && e.net === was.net && e.confirmations === (e.height > 0 ? was.confirmations + 1 : 0);
+      }),
+  );
+  check("and says that it is not complete", !unread.complete && listed.complete);
+  const failed = await reload({ getHistory: dropped });
+  check(
+    "a reload that cannot read the list of payments keeps every row, and still gives the tip",
+    failed.entries.map((e) => e.txid).join() === last.map((e) => e.txid).join() &&
+      failed.tipHeight === 480_101 && failed.totalKnown === null && !failed.complete,
+  );
+  check("a tip the server did not give is unknown, not 0", noTip.tipHeight === null, String(noTip.tipHeight));
+  check(
+    "a row in a block still counts as confirmed",
+    noTip.entries.some((e) => e.height > 0 && e.confirmations >= 1),
+  );
+}
+
+// 7. Session policy: how long an unlock survives closing the popup (extension
+//    only; the Android build has its screen-security and auto-lock checks here).
 //    A tampered or unrecognised value must not silently grant a long session —
 //    the same reasoning as the Android build's auto-lock policy, but the mechanism
 //    is different: the popup is destroyed rather than backgrounded, so the unlock
@@ -420,14 +1449,11 @@ if (process.argv.includes("--live")) {
 }
 
 // 8. Vault policy + KDF upgrade (security report MEDIUM-1 / L4).
-//    Runs against the real storage module + real WebCrypto, so this exercises the
-//    actual encrypt/decrypt/upgrade path rather than a mock. storage.ts falls back
-//    to an in-memory mirror outside an extension, which is exactly what a test
-//    wants — but that means the fixture has to be written through it, not to a
-//    localStorage stub (nothing reads localStorage any more).
+//    Uses the real storage module + the real WebCrypto, so this exercises the
+//    actual encrypt/decrypt/upgrade path rather than a mock. Outside an extension
+//    storage.ts is its in-memory copy alone; it starts empty here.
 {
-  const store = await import("../src/lib/storage");
-  store.hydrate();
+  storage.__resetForTests();
 
   const vault = await import("../src/lib/vault");
   const secrets = {
@@ -465,6 +1491,47 @@ if (process.argv.includes("--live")) {
     (await vault.unlockVault("correct horse battery")).mnemonic === secrets.mnemonic,
   );
 
+  // Setup that could not connect went back to the welcome screen with this
+  // vault saved, and a second Create replaced it (review K7).
+  let overwriteError = "";
+  try {
+    await vault.saveVault("another long passphrase", { ...secrets, mnemonic: "other words" });
+  } catch (e) {
+    overwriteError = (e as Error).message;
+  }
+  const kept = await vault.unlockVault("correct horse battery").then(
+    (s) => s.mnemonic === secrets.mnemonic,
+    () => false,
+  );
+  check(
+    "saveVault never replaces a wallet already on the device",
+    overwriteError !== "" && kept,
+    overwriteError || "replaced",
+  );
+
+  // Switching the address set re-encrypts the vault, so the value must survive
+  // and the passphrase must still guard it.
+  const switched = await vault.updateVaultSettings("correct horse battery", {
+    coinType: 0,
+  });
+  check("coin type is stored by a switch", switched.coinType === 0, String(switched.coinType));
+  check(
+    "re-encrypted vault keeps the new coin type",
+    (await vault.unlockVault("correct horse battery")).coinType === 0,
+  );
+  await vault.updateVaultSettings("correct horse battery", { coinType: 512 });
+  check(
+    "switching back restores the default set",
+    (await vault.unlockVault("correct horse battery")).coinType === 512,
+  );
+  let deriveGuard = false;
+  try {
+    await vault.updateVaultSettings("wrong horse battery", { coinType: 0 });
+  } catch {
+    deriveGuard = true;
+  }
+  check("a wrong passphrase cannot change the address set", deriveGuard);
+
   // Hand-build a LEGACY vault: schema 1, 310k iterations, 6-char passphrase.
   const enc = new TextEncoder();
   const salt = crypto.getRandomValues(new Uint8Array(16));
@@ -489,7 +1556,7 @@ if (process.argv.includes("--live")) {
     enc.encode(JSON.stringify(secrets)),
   );
   const b64 = (u: Uint8Array) => Buffer.from(u).toString("base64");
-  store.setItem(
+  storage.setItem(
     "rxd.wallet.vault.v1",
     JSON.stringify({
       v: 1,
@@ -519,9 +1586,9 @@ if (process.argv.includes("--live")) {
   );
 
   // Tampered KDF parameters must be refused, not honoured.
-  const tampered = JSON.parse(store.getItem("rxd.wallet.vault.v1")!);
+  const tampered = JSON.parse(storage.getItem("rxd.wallet.vault.v1")!);
   tampered.iterations = 1_000;
-  store.setItem("rxd.wallet.vault.v1", JSON.stringify(tampered));
+  storage.setItem("rxd.wallet.vault.v1", JSON.stringify(tampered));
   let tamperRejected = false;
   try {
     await vault.unlockVault("oldpass1");
@@ -529,6 +1596,61 @@ if (process.argv.includes("--live")) {
     tamperRejected = true;
   }
   check("absurd stored iteration count rejected", tamperRejected);
+
+  // Review Minor: createdAt was rewritten on every re-encryption.
+  vault.deleteVault();
+  await vault.saveVault("correct horse battery", secrets);
+  const createdAt = vault.readVaultMeta()?.createdAt;
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await vault.updateVaultSettings("correct horse battery", { label: "renamed" });
+  check(
+    "re-encrypting keeps the vault's creation time",
+    vault.readVaultMeta()?.createdAt === createdAt,
+    `${createdAt} -> ${vault.readVaultMeta()?.createdAt}`,
+  );
+
+  // Review Minor: there was no way to change the passphrase.
+  await vault.changePassphrase("correct horse battery", "a different long passphrase");
+  check(
+    "a changed passphrase opens the vault",
+    (await vault.unlockVault("a different long passphrase")).mnemonic === secrets.mnemonic,
+  );
+  const oldOne = await vault.unlockVault("correct horse battery").then(
+    () => "opened",
+    (e: Error) => e.message,
+  );
+  check("and the old one no longer does", oldOne === "Wrong passphrase", oldOne);
+  check("changing it keeps the creation time", vault.readVaultMeta()?.createdAt === createdAt);
+  const weak = await vault.changePassphrase("a different long passphrase", "short").then(
+    () => "",
+    (e: Error) => e.message,
+  );
+  check("the new passphrase must meet the policy", weak !== "", weak);
+
+  // Review Minor: no backoff on wrong passphrases. Three free tries, then each
+  // try waits, doubling; the wait is stored, so a restart does not clear it.
+  // Unlock, payment confirmation, reveal and the address-set switch all go
+  // through unlockVault.
+  vault.deleteVault();
+  await vault.saveVault("correct horse battery", secrets);
+  for (let i = 0; i < 4; i++) await vault.unlockVault("wrong horse battery").catch(() => undefined);
+  const waiting = await vault.unlockVault("correct horse battery").then(
+    () => "opened",
+    (e: Error) => e.message,
+  );
+  check("after four wrong passphrases even the right one waits", /try again in/i.test(waiting), waiting);
+  const stored = JSON.parse(storage.getItem("rxd.wallet.passphraseWait") ?? "{}");
+  stored.until = Date.now() - 1; // as time passing would
+  storage.setItem("rxd.wallet.passphraseWait", JSON.stringify(stored));
+  check(
+    "once the wait is over, the right passphrase opens it",
+    (await vault.unlockVault("correct horse battery")).mnemonic === secrets.mnemonic,
+  );
+  const fresh = await vault.unlockVault("wrong horse battery").then(
+    () => "opened",
+    (e: Error) => e.message,
+  );
+  check("and a success starts the count again", fresh === "Wrong passphrase", fresh);
 }
 
 // 9. Step-up authentication before spending.
@@ -545,7 +1667,9 @@ if (process.argv.includes("--live")) {
     label: "t",
     createdAt: 1,
   };
-  // Section 8 left a deliberately tampered vault behind.
+  // Section 8 left a deliberately tampered vault behind; start from an empty
+  // device, since saveVault never replaces a wallet.
+  vault.deleteVault();
   await vault.saveVault("correct horse battery", mine);
 
   let confirmed = true;
@@ -577,12 +1701,153 @@ if (process.argv.includes("--live")) {
     "a secret belonging to another wallet is refused",
     foreignWalletRejected,
   );
+
+  // The same words with another BIP39 passphrase or account are another wallet.
+  const otherExtension = await reauth
+    .confirmWithPassphrase("correct horse battery", { ...mine, bip39Passphrase: "extra" })
+    .then(() => false, () => true);
+  const otherAccount = await reauth
+    .confirmWithPassphrase("correct horse battery", { ...mine, account: 1 })
+    .then(() => false, () => true);
+  check("another BIP39 passphrase or account is another wallet", otherExtension && otherAccount);
+}
+
+// 9a. A server that cannot be reached is left alone (review Minor). The socket
+//     closes before connect()'s catch runs, so the SDK has already scheduled a
+//     reconnect, and its timer reopened the client that catch closed: every
+//     dead candidate kept reconnecting, even after the wallet locked.
+{
+  const walletLib = await import("../src/lib/wallet");
+  const opened: string[] = [];
+  class DeadSocket {
+    url: string;
+    readyState = 0;
+    listeners: Record<string, ((ev: unknown) => void)[]> = {};
+    constructor(url: string) {
+      this.url = url;
+      opened.push(url);
+      setTimeout(() => {
+        this.readyState = 3;
+        this.emit("error", {});
+        this.emit("close", {});
+      }, 1);
+    }
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      (this.listeners[type] ??= []).push(fn);
+    }
+    removeEventListener() {}
+    emit(type: string, ev: unknown) {
+      for (const fn of this.listeners[type] ?? []) fn(ev);
+    }
+    send() {
+      throw new Error("not open");
+    }
+    close() {}
+  }
+  const g = globalThis as { WebSocket?: unknown };
+  const realSocket = g.WebSocket;
+  g.WebSocket = DeadSocket;
+  try {
+    await walletLib
+      .connect("mainnet", undefined, undefined, {
+        candidates: ["wss://dead.invalid"],
+        budgetMs: 3_000,
+        connectTimeoutMs: 1_000,
+      })
+      .catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 1_300));
+  } finally {
+    g.WebSocket = realSocket;
+  }
+  check(
+    "a server that failed to connect is not retried in the background",
+    opened.length === 1,
+    `${opened.length} socket(s)`,
+  );
 }
 
 // 9. Connection failure handling (security of expectations: fail fast, say why).
 {
   const walletLib = await import("../src/lib/wallet");
   const servers = await import("../src/lib/servers");
+
+  // MEDIUM-2 quorum: the tip cross-check only proves anything across DISTINCT
+  // operators. Two hosts behind one administrator are one opinion, so the
+  // selector must never hand back the same operator twice — which is exactly what
+  // taking the first two of independentServers() did once rxdexplorer.com (the
+  // maintainer's own server) became the default primary.
+  const curated = servers.SERVERS.mainnet;
+  const fromDefault = servers.crossCheckCandidates("mainnet", curated[0].url);
+  check(
+    "cross-check peers come from distinct operators",
+    fromDefault.length === 2 &&
+      new Set(fromDefault.map((p) => p.operator)).size === 2 &&
+      !fromDefault.some((p) => p.operator === curated[0].operator),
+    fromDefault.map((p) => `wss://${p.operator}`).join(" + "),
+  );
+  const fromCore = servers.crossCheckCandidates(
+    "mainnet",
+    "wss://electrumx.radiantcore.org:443",
+  );
+  check(
+    "two hosts of one administrator count as one peer",
+    fromCore.filter((p) => p.operator === "radiant4people.com").length === 1,
+    fromCore.map((p) => p.operator).join(" + "),
+  );
+
+  // Review Minor: with another operator chosen, the cross-check asked
+  // rxdexplorer.com first, the server the README says choosing another avoids.
+  const fromOther = servers.crossCheckCandidates("mainnet", "wss://electrumx.radiant4people.com:50022");
+  check(
+    "with another operator chosen, the cross-check never asks the default one",
+    fromOther.length >= 1 && !fromOther.some((p) => p.operator === curated[0].operator),
+    fromOther.map((p) => p.operator).join(" + "),
+  );
+
+  // Review Minor: the cross-check opened a new connection on every poll.
+  {
+    const opened: string[] = [];
+    class TipSocket {
+      url: string;
+      readyState = 0;
+      listeners: Record<string, ((ev: unknown) => void)[]> = {};
+      constructor(url: string) {
+        this.url = url;
+        opened.push(url);
+        setTimeout(() => {
+          this.readyState = 1;
+          this.emit("open", {});
+        }, 1);
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        (this.listeners[type] ??= []).push(fn);
+      }
+      removeEventListener() {}
+      emit(type: string, ev: unknown) {
+        for (const fn of this.listeners[type] ?? []) fn(ev);
+      }
+      send(payload: string) {
+        const { id } = JSON.parse(payload);
+        const result = { height: 500_000, hex: "00".repeat(80) };
+        setTimeout(() => this.emit("message", { data: JSON.stringify({ jsonrpc: "2.0", id, result }) }), 1);
+      }
+      close() {
+        this.readyState = 3;
+        setTimeout(() => this.emit("close", {}), 1);
+      }
+    }
+    const g = globalThis as { WebSocket?: unknown };
+    const realSocket = g.WebSocket;
+    g.WebSocket = TipSocket;
+    try {
+      await walletLib.crossCheckTip("mainnet", curated[0].url);
+      await walletLib.crossCheckTip("mainnet", curated[0].url);
+    } finally {
+      (walletLib as { closeTipPeers?: () => void }).closeTipPeers?.();
+      g.WebSocket = realSocket;
+    }
+    check("two cross-checks share one connection", opened.length === 1, `${opened.length} connection(s)`);
+  }
 
   const verified = servers.SERVERS.mainnet
     .filter((s) => s.verified)
@@ -593,9 +1858,6 @@ if (process.argv.includes("--live")) {
     auto.length === verified.length && auto.every((u) => verified.includes(u)),
     `${auto.length} endpoint(s): ${auto.map((u) => u.replace("wss://", "")).join(", ")}`,
   );
-  // The curated list was synced to the Android build (1.0.13): every listed host
-  // now answers, so there is no "dead but selectable" tier left. What matters is
-  // that nothing listed is un-provable and that quorum still has two operators.
   const hostOf = (url: string) => url.replace(/^wss:\/\//, "").split(":")[0];
   check(
     "every endpoint is wss:// on a hostname, never a bare IP",
@@ -710,10 +1972,8 @@ if (process.argv.includes("--live")) {
   check("unit price for a 'normal' coin", price.formatUsdPrice(12.5) === "$12.50");
   check("no price, no string", price.formatUsdPrice(0) === "");
 
-  // Cache + fallback, with a stubbed fetch. Storage is the real module's
-  // in-memory mirror, so reset it to start from a cold cache.
-  const priceStore = await import("../src/lib/storage");
-  priceStore.removeItem("rxd.price.usd");
+  // Cache + fallback, with a stubbed fetch and empty storage.
+  storage.__resetForTests();
 
   let calls = 0;
   const goodFetch = (async (url: string) => {
@@ -750,7 +2010,12 @@ if (process.argv.includes("--live")) {
     `stale=${stale?.stale}`,
   );
 
-  priceStore.removeItem("rxd.price.usd");
+  // Review Minor: the cache had no maximum age, so a price from weeks ago
+  // showed as merely stale.
+  const weekOld = await price.fetchRxdUsd({ fetchImpl: offlineFetch, now: 1_000 + 7 * 86_400_000 });
+  check("a cached price older than a day is not shown", weekOld === null, JSON.stringify(weekOld));
+
+  storage.__resetForTests();
   const nothing = await price.fetchRxdUsd({ fetchImpl: offlineFetch, now: 5_000 });
   check("returns null (not a throw) when nothing is available", nothing === null);
 }
@@ -852,6 +2117,100 @@ if (process.argv.includes("--live")) {
     `${handle2.subscribed.length} ok / ${handle2.failed.length} refused`,
   );
   await handle2.dispose();
+
+  // The fake above keeps a listener per address. The SDK's ElectrumClient keeps
+  // one handler per method, so each subscription replaced the last and only the
+  // newest address ever notified (review N6). The real client, requests answered
+  // in place, notifications fed to it as the socket would:
+  const { ElectrumClient } = await import("@radiant-core/sdk");
+  const client = new ElectrumClient({ endpoint: "wss://example.invalid", reconnect: false });
+  const raw = client as unknown as {
+    request: (...args: unknown[]) => Promise<unknown>;
+    onMessage: (data: string) => void;
+  };
+  raw.request = async () => null;
+  const notify = (hash: string) =>
+    raw.onMessage(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "blockchain.scripthash.subscribe",
+        params: [hash, "changed"],
+      }),
+    );
+  const watcher = live.perScripthash(client);
+  const heard: string[] = [];
+  const hashes = ["a1", "a2", "a3"].map((s) => s.repeat(32));
+  for (const hash of hashes) await watcher.subscribe(hash, () => heard.push(hash));
+  hashes.forEach(notify);
+  check("every subscribed script hash notifies", heard.length === 3, `${heard.length} of 3`);
+  await watcher.unsubscribe(hashes[0]);
+  notify(hashes[0]);
+  notify(hashes[1]);
+  check(
+    "unsubscribing one script hash leaves the others",
+    heard.length === 4 && heard[3] === hashes[1],
+    `${heard.length} heard`,
+  );
+
+  // blockchain.scripthash.unsubscribe only exists from protocol 1.4.2, and the
+  // wallet negotiated "1.4", so every unsubscribe was an unknown method.
+  const realWs = (globalThis as { WebSocket?: unknown }).WebSocket;
+  let asked: unknown = null;
+  class VersionSocket {
+    readyState = 0;
+    listeners: Record<string, ((event: unknown) => void)[]> = {};
+    constructor() {
+      setTimeout(() => {
+        this.readyState = 1;
+        this.emit("open", {});
+      }, 0);
+    }
+    addEventListener(type: string, fn: (event: unknown) => void) {
+      (this.listeners[type] ??= []).push(fn);
+    }
+    removeEventListener() {}
+    emit(type: string, event: unknown) {
+      for (const fn of this.listeners[type] ?? []) fn(event);
+    }
+    send(payload: string) {
+      const message = JSON.parse(payload);
+      if (message.method === "server.version") asked = message.params[1];
+      setTimeout(
+        () => this.emit("message", { data: JSON.stringify({ id: message.id, result: ["Fake", "1.4.2"] }) }),
+        0,
+      );
+    }
+    close() {}
+  }
+  (globalThis as { WebSocket?: unknown }).WebSocket = VersionSocket;
+  try {
+    const connection = await connect("mainnet", undefined, undefined, {
+      candidates: ["wss://fake.invalid"],
+    });
+    connection.client.close();
+  } finally {
+    (globalThis as { WebSocket?: unknown }).WebSocket = realWs;
+  }
+  check(
+    "connecting asks for protocol 1.4.2, which has unsubscribe",
+    Array.isArray(asked) && (asked as string[]).includes("1.4.2"),
+    JSON.stringify(asked),
+  );
+
+  // Token outputs arriving at the next fresh address must push too (review T1).
+  const real = [0, 1, 2, 3, 4].map((i) => ({ key: wallet.deriveKey(i), used: i === 0, change: 0 }));
+  const tokenFake = makeFake();
+  const handle3 = await live.watchWalletAddresses(tokenFake as never, real, () => {}, {
+    lookahead: 3,
+    settleMs: 0,
+    includeTokens: true,
+  });
+  const lookaheadHash = tokenScriptHashesFor(real[1].key.address)[0].hash;
+  check(
+    "token outputs are watched on the lookahead addresses too",
+    handle3.subscribed.includes(lookaheadHash),
+  );
+  await handle3.dispose();
 }
 
 // 14. Block explorer links for a tapped transaction.
@@ -873,14 +2232,34 @@ if (process.argv.includes("--live")) {
     "always https (the native plugin refuses anything else)",
     (ex.explorerTxUrl(txid) ?? "").startsWith("https://"),
   );
-}
 
+  // Extension only: there is no native plugin, so openTab.ts holds the list of
+  // hosts a link may open on, and chrome.tabs.create would go anywhere.
+  check("a link it builds is one openTab.ts will open", ex.isAllowedExplorerUrl(expected));
+  check(
+    "a link on any other host is refused",
+    !ex.isAllowedExplorerUrl(`https://example.org/tx/${txid}`) &&
+      !ex.isAllowedExplorerUrl(`https://radiantexplorer.com.example.org/tx/${txid}`) &&
+      !ex.isAllowedExplorerUrl(`https://radiantexplorer.com@example.org/tx/${txid}`),
+  );
+  check(
+    "anything but https is refused",
+    !ex.isAllowedExplorerUrl(`http://radiantexplorer.com/tx/${txid}`) &&
+      !ex.isAllowedExplorerUrl("javascript:alert(1)") &&
+      !ex.isAllowedExplorerUrl("radiantexplorer.com") &&
+      !ex.isAllowedExplorerUrl(""),
+  );
+  const { openExternalUrl } = await import("../src/lib/openTab");
+  const opened = await openExternalUrl(`https://example.org/tx/${txid}`).then(
+    () => "opened",
+    (e: Error) => e.message,
+  );
+  check("openTab.ts does not open a link off the list", /allowlisted/.test(opened), opened);
 // 15. SPV: header proof of work, chain linkage and merkle inclusion.
-//     Fixtures below are real mainnet data, captured with scripts/_spv-probe.mjs.
-//     The hash choices are the point: Radiant hashes blocks with SHA-512/256 but
-//     transaction ids and merkle nodes with SHA-256, so a Bitcoin-shaped verifier
-//     rejects every real header while a SHA-512-shaped one accepts forged merkle
-//     proofs. Both directions are asserted.
+//     Fixtures are real mainnet data. The hash choices are the point: Radiant hashes
+//     blocks with SHA-512/256 but transaction ids and merkle nodes with SHA-256, so a
+//     Bitcoin-shaped verifier rejects every real header while a SHA-512-shaped one
+//     accepts forged merkle proofs. Both directions are asserted.
 {
   const spv = await import("../src/lib/spv");
 
@@ -906,12 +2285,15 @@ if (process.argv.includes("--live")) {
     header.hash === "00000000000000f453716d93ed7880cad423b32446885813fceee3422dcb4cd5",
     header.hash,
   );
-  check("header prev/parent decoded", header.prev === "00000000000001330169b0b0b5479122625765c95011117628a02a8b7d3ec9b6");
+  check(
+    "header prev/parent decoded",
+    header.prev === "00000000000001330169b0b0b5479122625765c95011117628a02a8b7d3ec9b6",
+  );
   check("header merkle root decoded", header.merkleRoot === MERKLE_479445);
   check("header bits decoded", header.bits === 0x1a017660, "0x" + header.bits.toString(16));
   check("real header meets its target", header.meetsTarget);
 
-  // Flipping one nonce byte must break the proof — otherwise the check is vacuous.
+  // Flipping one nonce byte must break the proof, or the check is vacuous.
   const tampered =
     HEADER_479445.slice(0, 152) +
     (HEADER_479445.slice(152, 154) === "00" ? "01" : "00") +
@@ -935,6 +2317,174 @@ if (process.argv.includes("--live")) {
     "a corrupted merkle branch is rejected",
     (await spv.merkleRootFromProof(TXID, corrupted, 0)) !== MERKLE_479445,
   );
+
+  // The Home summary must not overstate or alarm. Each case is a real state the
+  // wallet can be in, and "0 checked" is the one most easily mis-worded.
+  check(
+    "summary: nothing checked yet",
+    spv.describeProofs(null, 3) === "transactions not proven yet",
+    spv.describeProofs(null, 3),
+  );
+  check(
+    "summary: no confirmed transactions",
+    spv.describeProofs({ checked: 0, proven: 0 }, 0) === "nothing confirmed to prove yet",
+    spv.describeProofs({ checked: 0, proven: 0 }, 0),
+  );
+  check(
+    "summary: confirmed rows but none checked",
+    spv.describeProofs({ checked: 0, proven: 0 }, 4) === "transactions not proven yet",
+    spv.describeProofs({ checked: 0, proven: 0 }, 4),
+  );
+  check(
+    "summary: all proven",
+    spv.describeProofs({ checked: 3, proven: 3 }, 3) === "3 of 3 confirmed transactions proven",
+    spv.describeProofs({ checked: 3, proven: 3 }, 3),
+  );
+  check(
+    "summary: one transaction is singular",
+    spv.describeProofs({ checked: 1, proven: 1 }, 1) === "1 of 1 confirmed transaction proven",
+    spv.describeProofs({ checked: 1, proven: 1 }, 1),
+  );
+  check(
+    "summary: a failed proof shows the shortfall",
+    spv.describeProofs({ checked: 4, proven: 2 }, 4) === "2 of 4 confirmed transactions proven",
+    spv.describeProofs({ checked: 4, proven: 2 }, 4),
+  );
+  check(
+    "summary: bounded work is disclosed",
+    spv
+      .describeProofs({ checked: 8, proven: 8 }, 20)
+      .endsWith("(newest 8 checked)"),
+    spv.describeProofs({ checked: 8, proven: 8 }, 20),
+  );
+
+  // Which rows to prove. Rows below the checkpoint cannot be proven, so trying
+  // counted them as failed proofs and an honest server showed the red warning
+  // (review N4); unbound rows must not be proven at all (review N1).
+  const top = spv.CHECKPOINT.height;
+  const row = (height: number, bound = true) => ({
+    txid: height.toString(16).padStart(64, "0"),
+    height,
+    confirmations: 1,
+    direction: "received" as const,
+    net: 1n,
+    bound,
+  });
+  const below = row(top - 1);
+  const unbound = row(top + 5, false);
+  const recent = Array.from({ length: 10 }, (_, i) => row(top + 100 - i));
+  // Newest first, as history arrives: a wallet with little recent activity has
+  // older rows among its newest confirmed ones.
+  const candidates = spv.proofCandidates([row(0), unbound, ...recent.slice(0, 3), below]);
+  check("rows below the checkpoint are not proved", !candidates.includes(below));
+  check("unbound rows are not proved", !candidates.includes(unbound));
+  check("pending rows are not proved", candidates.every((c) => c.height > 0));
+  check(
+    "at most 8 rows are proved per refresh",
+    spv.proofCandidates(recent).length === 8,
+    String(spv.proofCandidates(recent).length),
+  );
+
+  // The server decided how far the chain check went: it could end the chain one
+  // forged header past the checkpoint, or report the checkpoint itself as the
+  // tip with nothing checked (review N2). An independent tip anchors it.
+  const chain = {
+    ok: true,
+    tip: top + 20_000,
+    tipHash: "00".repeat(32),
+    checked: 20_000,
+    reason: "",
+    merkleRoots: new Map<number, string>(),
+  };
+  check("a chain within drift of an independent tip stays verified", spv.anchorChain(chain, top + 20_001).ok);
+  check(
+    "a chain that stops short of an independent tip is not verified",
+    !spv.anchorChain({ ...chain, tip: top + 1, checked: 1 }, top + 20_000).ok,
+  );
+  check(
+    "a chain that ends at the checkpoint is not verified",
+    !spv.anchorChain({ ...chain, tip: top, checked: 0 }, top + 20_000).ok,
+  );
+  check("with no independent tip the chain is not verified", !spv.anchorChain(chain, null).ok);
+
+  // A reload between proof runs dropped every ✓ (review N5), and confirmations
+  // came from a tip nobody checked (review N2).
+  const proven = row(top + 10);
+  const moved = row(top + 20);
+  const snapshot = {
+    tip: top + 30,
+    proofs: new Map([
+      [proven.txid, { verified: true, reason: "", height: proven.height }],
+      [moved.txid, { verified: true, reason: "", height: moved.height - 1 }],
+      [unbound.txid, { verified: true, reason: "", height: unbound.height }],
+    ]),
+  };
+  const [again, reorged, stillUnbound] = spv.applySpv([proven, moved, unbound], snapshot);
+  check("a reload keeps the proof of a row proven before", again.verified === true);
+  check("a proof made at another height is dropped", reorged.verified === undefined);
+  check("an unbound row never shows a proof", stillUnbound.verified === undefined);
+  check(
+    "confirmations count from the verified chain's tip",
+    again.confirmations === 21,
+    String(again.confirmations),
+  );
+  check(
+    "without a passing chain check no row shows a proof",
+    spv.applySpv([{ ...proven, verified: true }], null)[0].verified === undefined,
+  );
+}
+
+// 15b. The header sync (review Minor): it downloaded every header before checking
+//      any (60,480 claimed headers took 235 MB before the first one failed), and
+//      nothing capped the tip a server could claim. And targetFromBits ignored
+//      the sign bit and the proof-of-work limit.
+{
+  const spv = await import("../src/lib/spv");
+  check("a negative compact target is no target", spv.targetFromBits(0x04923456) === 0n);
+  check("a target above the proof-of-work limit is no target", spv.targetFromBits(0x2100ffff) === 0n);
+  check("a valid target is unchanged", spv.targetFromBits(0x1d00ffff) === 0xffffn << 208n);
+
+  const CHECKPOINT_HEADER =
+    "000000208ab64bb0377b6571acf410a17d84ce5205038ebec5172d368e0000000000000012" +
+    "cd904a5c7204cb5c139f74c0e310e72e2d259d073efe11d7512bb21221a70fa922276bb4" +
+    "aa011a2d63b58f";
+  check(
+    "the fixture is the pinned checkpoint",
+    spv.parseHeader(CHECKPOINT_HEADER, spv.CHECKPOINT.height).hash === spv.CHECKPOINT.hash,
+  );
+  /** A server claiming `tip`, whose headers after the checkpoint are garbage. */
+  const serving = (tip: number) => {
+    const asked: number[] = [];
+    const client = {
+      request: async (method: string, ...params: number[]) => {
+        if (method === "blockchain.headers.subscribe") return { height: tip };
+        if (method === "blockchain.block.header") return CHECKPOINT_HEADER;
+        if (method === "blockchain.block.headers") {
+          asked.push(params[1]);
+          // At most three batches, so the old code cannot run away here.
+          const count = asked.length > 3 ? 0 : params[1];
+          return { count, hex: "00".repeat(80 * count) };
+        }
+        throw new Error(`not served: ${method}`);
+      },
+    } as unknown as ElectrumClient;
+    return { client, asked };
+  };
+  const yearLater = (spv.CHECKPOINT.time + 365 * 86_400) * 1000;
+  const garbage = serving(spv.CHECKPOINT.height + 3 * 2016);
+  const stopped = await spv.syncChain(garbage.client, yearLater);
+  check(
+    "headers are checked as they arrive: a bad first batch ends the sync",
+    !stopped.ok && garbage.asked.length === 1,
+    `${garbage.asked.length} batch(es) requested`,
+  );
+  const runaway = serving(spv.CHECKPOINT.height + 10_000_000);
+  const refused = await spv.syncChain(runaway.client, (spv.CHECKPOINT.time + 86_400) * 1000);
+  check(
+    "a tip beyond what the time since the checkpoint allows is refused unread",
+    !refused.ok && runaway.asked.length === 0,
+    `${refused.reason} (${runaway.asked.length} batch(es))`,
+  );
 }
 
 // 16. SPV against the live chain.
@@ -942,41 +2492,32 @@ if (process.argv.includes("--live")) {
   const spv = await import("../src/lib/spv");
   const walletLib = await import("../src/lib/wallet");
 
-  let chainOk = false;
+  const { client } = await walletLib.connect("mainnet");
   try {
-    const { client } = await walletLib.connect("mainnet");
-    try {
-      const chain = await spv.syncChain(client);
-      chainOk = chain.ok;
-      check(
-        "connects and verifies headers from the pinned checkpoint",
-        chain.ok,
-        chain.ok ? `${chain.checked} header(s), tip ${chain.tip}` : chain.reason,
-      );
-      if (chain.ok) {
-        check(
-          "verified tip matches the server's tip",
-          chain.tip === (await client.request<{ height: number }>("blockchain.headers.subscribe")).height,
-          String(chain.tip),
-        );
-      }
-    } finally {
-      try {
-        client.close();
-      } catch {
-        /* ignore */
-      }
-    }
-  } catch (e) {
-    check("connects and verifies headers from the pinned checkpoint", false, (e as Error).message);
-  }
+    const chain = await spv.syncChain(client);
+    check(
+      "connects and verifies headers from the pinned checkpoint",
+      chain.ok,
+      chain.ok ? `${chain.checked} header(s), tip ${chain.tip}` : chain.reason,
+    );
 
-  if (chainOk) {
-    // One more connection for the merkle and txid checks (state is cheap, sockets
-    // are not: the previous one is closed by now).
-    const { client } = await walletLib.connect("mainnet");
-    try {
-      const chain = await spv.syncChain(client);
+    // Review Minor: every check walked from the checkpoint again; the next one
+    // starts from the tip this one verified.
+    let fetched = 0;
+    const counting = {
+      request: (method: string, ...params: unknown[]) => {
+        if (method === "blockchain.block.headers") fetched += Number(params[1]);
+        return client.request(method, ...params);
+      },
+    } as unknown as ElectrumClient;
+    const again = await spv.syncChain(counting);
+    check(
+      "a second check fetches only the new headers",
+      again.ok && fetched <= again.tip - chain.tip && again.merkleRoots.has(chain.tip),
+      `${fetched} header(s) fetched, ${again.tip - chain.tip} new`,
+    );
+
+    if (chain.ok) {
       const txid = await client.request<string>(
         "blockchain.transaction.id_from_pos",
         chain.tip,
@@ -985,9 +2526,14 @@ if (process.argv.includes("--live")) {
       );
 
       const proof = await spv.verifyTransaction(client, txid, chain.tip, chain.merkleRoots);
-      check("live transaction inclusion proof verifies", proof.verified, proof.reason || txid.slice(0, 16) + "…");
+      check(
+        "live transaction inclusion proof verifies",
+        proof.verified,
+        proof.reason || txid.slice(0, 16) + "…",
+      );
 
-      const bogus = cand_txid(txid);
+      // A digest that is definitely not in that block.
+      const bogus = (txid[0] === "0" ? "1" : "0") + txid.slice(1);
       const badProof = await spv.verifyTransaction(client, bogus, chain.tip, chain.merkleRoots);
       check("a wrong transaction id fails its proof", badProof.verified === false);
 
@@ -997,101 +2543,25 @@ if (process.argv.includes("--live")) {
         "a tampered body no longer matches its txid",
         (await spv.verifyTxid(raw.replace(/^../, "ff"), txid)) === false,
       );
-    } finally {
-      try {
-        client.close();
-      } catch {
-        /* ignore */
-      }
+    }
+  } finally {
+    try {
+      client.close();
+    } catch {
+      /* ignore */
     }
   }
-
-  // A digest that is definitely not a transaction in that block.
-  function cand_txid(txid: string): string {
-    return (txid[0] === "0" ? "1" : "0") + txid.slice(1);
-  }
-}
-// 17. Background watch list: the only thing the extension lets the background know.
-//     It must contain public data only, and a corrupted entry must never be trusted
-//     into a connection.
-{
-  const watch = await import("../src/lib/watchList");
-  const sdk = await import("@radiant-core/sdk");
-
-  // A real mainnet address, because buildWatchList derives scripthashes through the
-  // SDK, which validates the base58 checksum.
-  const ADDRESS = "18qiat9Kff5niCcincht6efD8HhFfzL1AJ";
-  const used = { key: { address: ADDRESS }, used: true } as never;
-  const unused = { key: { address: ADDRESS }, used: false } as never;
-
-  const list = watch.buildWatchList("wss://electrumx.radiant4people.com:50022", [
-    used,
-    unused,
-    unused,
-    unused,
-  ]);
-  check("watch list covers used plus a lookahead", list.addresses.length === 4, String(list.addresses.length));
-  check(
-    "watch list holds scripthashes, not addresses-with-keys",
-    // 4 address hashes + the 2 zeroed-ref token hashes of the one used address
-    // (Glyph discovery, synced from the Android 1.4.0 build).
-    list.scripthashes.length === 6 &&
-      list.scripthashes.every((s) => /^[0-9a-f]{64}$/i.test(s)),
-  );
-  check(
-    "scripthashes match the SDK's derivation",
-    list.scripthashes[0] === sdk.addressToScriptHash(ADDRESS, "mainnet"),
-    list.scripthashes[0]?.slice(0, 16) + "…",
-  );
-  check(
-    "the watch list carries no secret",
-    !JSON.stringify(list).toLowerCase().includes("mnemonic"),
-  );
-
-  watch.saveWatchList(list);
-  const restored = watch.loadWatchList();
-  check(
-    "watch list round-trips through storage",
-    restored?.endpoint === list.endpoint &&
-      restored?.scripthashes.join(",") === list.scripthashes.join(","),
-  );
-
-  // Corrupt or hostile entries must be refused, not connected to.
-  const store = await import("../src/lib/storage");
-  store.setItem("rxd.watch.list", "{not json");
-  check("malformed watch list rejected", watch.loadWatchList() === null);
-  store.setItem(
-    "rxd.watch.list",
-    JSON.stringify({ endpoint: "ws://insecure.example", scripthashes: ["00".repeat(32)] }),
-  );
-  check("non-wss endpoint rejected", watch.loadWatchList() === null);
-  store.setItem(
-    "rxd.watch.list",
-    JSON.stringify({ endpoint: "wss://ok.example:50022", scripthashes: ["nothex"] }),
-  );
-  check("non-hex scripthash rejected", watch.loadWatchList() === null);
-
-  watch.clearWatchList();
-  check("clearing removes the watch list", watch.loadWatchList() === null);
-
-  check("background watching defaults to on", watch.loadWatchEnabled() === true);
-  watch.saveWatchEnabled(false);
-  check("watching can be turned off", watch.loadWatchEnabled() === false);
-  watch.saveWatchEnabled(true);
 }
 
 
+}
 
-
-// 18. Server list management (Android 1.0.13) and the SPV proof summary
-//     (Android 1.0.12), ported with the same expectations so the two clients
-//     cannot drift apart silently. Storage here is chrome.storage's in-memory
-//     mirror - there is no chrome API under Node - so these are logic checks.
+// 17. User-managed servers: addressing rules, add/remove/hide, safety guards.
+//     Starts from empty storage.
 {
+  storage.__resetForTests();
+
   const servers = await import("../src/lib/servers");
-  const spv = await import("../src/lib/spv");
-  const store = await import("../src/lib/storage");
-
   const parsedUrl = (raw: string) => {
     const result = servers.parseServerUrl(raw);
     return "url" in result ? result.url : null;
@@ -1130,11 +2600,11 @@ if (process.argv.includes("--live")) {
     "credentials are refused",
     parseError("wss://user:pw@host.example.org:50022") !== "",
   );
-  check(
-    "an out-of-range port is refused",
-    parseError("wss://host.example.org:70000") !== "",
-  );
+  check("an out-of-range port is refused", parseError("wss://host.example.org:70000") !== "");
   check("junk is refused", parseError("wss://%%%") !== "");
+  // Review Minor: the hint said host names, and the parser took bare IPs.
+  check("a bare IPv4 address is refused", parseError("wss://203.0.113.7:50022") !== "");
+  check("a bare IPv6 address is refused", parseError("wss://[2001:db8::1]:50022") !== "");
 
   const curated = servers.SERVERS.mainnet.map((s) => s.url);
   const custom = "wss://electrumx.example.org:50022";
@@ -1144,48 +2614,30 @@ if (process.argv.includes("--live")) {
     `${servers.allServers("mainnet").length} listed`,
   );
 
-  // MEDIUM-2 quorum: the tip cross-check only proves anything across DISTINCT
-  // operators. Two hosts behind one administrator are one opinion, so the selector
-  // must never hand back the same operator twice - which is exactly what taking the
-  // first two of independentServers() did once rxdexplorer.com (the maintainer's own
-  // server) became the default primary.
-  const primaryEntry = servers.findServer("mainnet", curated[0]);
-  const fromDefault = servers.crossCheckCandidates("mainnet", curated[0]);
-  check(
-    "cross-check peers come from distinct operators",
-    fromDefault.length === 2 &&
-      new Set(fromDefault.map((p) => p.operator)).size === 2 &&
-      !fromDefault.some((p) => p.operator === primaryEntry?.operator),
-    fromDefault.map((p) => p.operator).join(" + "),
-  );
-  const fromCore = servers.crossCheckCandidates(
-    "mainnet",
-    "wss://electrumx.radiantcore.org:443",
-  );
-  check(
-    "two hosts of one administrator count as one peer",
-    fromCore.filter((p) => p.operator === "radiant4people.com").length === 1,
-    fromCore.map((p) => p.operator).join(" + "),
-  );
   const added = servers.addCustomServer("mainnet", "electrumx.example.org:50022");
   check(
     "a user-added server is stored, normalised and marked custom",
     added.url === custom && added.custom === true && added.verified === false,
     added.url,
   );
+  // Review Minor: a user-added host's operator was its whole host name, so two
+  // hosts of one domain counted as two independent opinions.
   check(
-    "it is listed with its own operator",
+    "it is listed with its domain as operator",
     servers.allServers("mainnet").length === curated.length + 1 &&
-      servers.findServer("mainnet", custom)?.operator === "electrumx.example.org",
+      servers.findServer("mainnet", custom)?.operator === "example.org",
+    String(servers.findServer("mainnet", custom)?.operator),
+  );
+  check(
+    "sibling hosts share an operator; country-code domains keep three labels",
+    servers.operatorOf("electrumx2.example.org") === "example.org" &&
+      servers.operatorOf("rx.node.example.co.uk") === "example.co.uk",
   );
   check(
     "auto-connect still tries curated verified endpoints first",
     servers.autoCandidates("mainnet")[0] === curated[0] &&
       servers.autoCandidates("mainnet").includes(custom),
-    servers
-      .autoCandidates("mainnet")
-      .map((u) => u.replace("wss://", ""))
-      .join(", "),
+    servers.autoCandidates("mainnet").map((u) => u.replace("wss://", "")).join(", "),
   );
 
   let duplicateRejected = false;
@@ -1202,7 +2654,9 @@ if (process.argv.includes("--live")) {
   } catch {
     curatedDuplicateRejected = true;
   }
-  check("a curated endpoint cannot be added a second time", curatedDuplicateRejected);  servers.setCustomServerVerified("mainnet", custom, true);
+  check("a curated endpoint cannot be added a second time", curatedDuplicateRejected);
+
+  servers.setCustomServerVerified("mainnet", custom, true);
   check(
     "a passed handshake is remembered",
     servers.findServer("mainnet", custom)?.verified === true,
@@ -1270,7 +2724,7 @@ if (process.argv.includes("--live")) {
   servers.restoreHiddenServers("mainnet");
 
   // Storage is not trusted: an injected ws:// entry must be dropped on read.
-  store.setItem(
+  storage.setItem(
     "rxd.wallet.customServers.v1",
     JSON.stringify({
       mainnet: [
@@ -1294,307 +2748,108 @@ if (process.argv.includes("--live")) {
     servers.findServer("mainnet", "wss://good.example.org:50022")?.verified === true,
   );
 
-  // The Home summary must not overstate or alarm: "0 checked" is the state most
-  // easily mis-worded, and a failed proof has to read as a shortfall.
+  // Review Minor: the preferred server was read back without re-validation.
+  storage.setItem("rxd.wallet.preferredServer", "ws://plain.example.org:50012");
+  check("a stored preferred server is re-validated", servers.getPreferredServer() === null);
+  storage.setItem("rxd.wallet.preferredServer", "WSS://ElectrumX.Example.ORG:443");
   check(
-    "summary: nothing checked yet",
-    spv.describeProofs(null, 3) === "transactions not proven yet",
-    spv.describeProofs(null, 3),
-  );
-  check(
-    "summary: no confirmed transactions",
-    spv.describeProofs({ checked: 0, proven: 0 }, 0) ===
-      "nothing confirmed to prove yet",
-    spv.describeProofs({ checked: 0, proven: 0 }, 0),
-  );
-  check(
-    "summary: confirmed rows but none checked",
-    spv.describeProofs({ checked: 0, proven: 0 }, 4) ===
-      "transactions not proven yet",
-    spv.describeProofs({ checked: 0, proven: 0 }, 4),
-  );
-  check(
-    "summary: all proven",
-    spv.describeProofs({ checked: 3, proven: 3 }, 3) ===
-      "3 of 3 confirmed transactions proven",
-    spv.describeProofs({ checked: 3, proven: 3 }, 3),
-  );
-  check(
-    "summary: one transaction is singular",
-    spv.describeProofs({ checked: 1, proven: 1 }, 1) ===
-      "1 of 1 confirmed transaction proven",
-    spv.describeProofs({ checked: 1, proven: 1 }, 1),
-  );
-  check(
-    "summary: a failed proof shows the shortfall",
-    spv.describeProofs({ checked: 4, proven: 2 }, 4) ===
-      "2 of 4 confirmed transactions proven",
-    spv.describeProofs({ checked: 4, proven: 2 }, 4),
-  );
-  check(
-    "summary: bounded work is disclosed",
-    spv.describeProofs({ checked: 8, proven: 8 }, 20).endsWith("(newest 8 checked)"),
-    spv.describeProofs({ checked: 8, proven: 8 }, 20),
+    "and read back in its canonical form",
+    servers.getPreferredServer() === "wss://electrumx.example.org",
+    String(servers.getPreferredServer()),
   );
 
   // Leave nothing behind for anything that runs after this section.
-  store.removeItem("rxd.wallet.customServers.v1");
-  store.removeItem("rxd.wallet.hiddenServers.v1");
-  store.removeItem("rxd.wallet.preferredServer");
+  storage.__resetForTests();
 }
-// Glyph tokens (synced from the Android 1.4.0 build): discovery hashes,
-// metadata decoding and the send-time guard rails. All offline — the money
-// path here is "never sign a token away by accident", which is testable
-// without a server.
+
+// 18. Background watch list (extension only): the only thing the extension lets
+//     the background know. It must contain public data only, and a corrupted
+//     entry must never be trusted into a connection.
 {
-  const glyphs = await import("../src/lib/glyphs");
-  const { encode: cborEncode } = await import("cbor-x");
+  const watch = await import("../src/lib/watchList");
   const sdk = await import("@radiant-core/sdk");
-  const { scriptHash, zeroRefs, nftScript, ftScript, packRef, DUST_LIMIT } = sdk;
 
-  // Ref formats: listunspent's "txid{i}vout" and the REST spellings parse;
-  // the packed on-chain operand form must NOT (it goes through unpackRef).
-  const refTxid = "b2".repeat(32);
-  check(
-    "parseServerRef accepts txid{i}vout",
-    glyphs.parseServerRef(`${refTxid}i3`)?.vout === 3,
-  );
-  check(
-    "parseServerRef accepts txid:vout and txid_vout",
-    glyphs.parseServerRef(`${refTxid}:3`)?.vout === 3 &&
-      glyphs.parseServerRef(`${refTxid}_3`)?.vout === 3,
-  );
-  check(
-    "parseServerRef rejects the packed 72-hex operand",
-    glyphs.parseServerRef(packRef(refTxid, 3)) === null,
-  );
-  // ref.get wants display txid + BIG-endian vout — pinned by the Android
-  // probe against ElectrumX 1.4.1; the little-endian form resolves to nothing.
-  check(
-    "refGetArg is display txid + big-endian vout",
-    glyphs.refGetArg(refTxid, 1) === `${refTxid}00000001`,
-    glyphs.refGetArg(refTxid, 1),
-  );
+  // A real mainnet address, because buildWatchList derives scripthashes through the
+  // SDK, which validates the base58 checksum.
+  const ADDRESS = "18qiat9Kff5niCcincht6efD8HhFfzL1AJ";
+  const used = { key: { address: ADDRESS }, used: true } as never;
+  const unused = { key: { address: ADDRESS }, used: false } as never;
 
-  // Discovery: tokens are indexed under the ZEROED-ref script hashes, and the
-  // NFT and FT variants must differ from each other and from the P2PKH hash.
-  const hashes = glyphs.tokenScriptHashesFor(k0.address);
+  const list = watch.buildWatchList("wss://electrumx.radiant4people.com:50022", [
+    used,
+    unused,
+    unused,
+    unused,
+  ]);
+  check("watch list covers used plus a lookahead", list.addresses.length === 4, String(list.addresses.length));
   check(
-    "tokenScriptHashesFor returns nft+ft zeroed-ref hashes",
-    hashes.length === 2 &&
-      hashes[0].kind === "nft" &&
-      hashes[1].kind === "ft" &&
-      hashes[0].hash === scriptHash(zeroRefs(nftScript(k0.address, glyphs.ZERO_REF))) &&
-      hashes[1].hash === scriptHash(zeroRefs(ftScript(k0.address, glyphs.ZERO_REF))) &&
-      hashes[0].hash !== hashes[1].hash,
-    hashes.map((h) => h.hash.slice(0, 10)).join(" / "),
+    "watch list holds scripthashes, not addresses-with-keys",
+    // 4 address hashes + the 2 zeroed-ref token hashes of the one address they
+    // all are here.
+    list.scripthashes.length === 6 &&
+      list.scripthashes.every((s) => /^[0-9a-f]{64}$/i.test(s)),
+  );
+  check(
+    "scripthashes match the SDK's derivation",
+    list.scripthashes[0] === sdk.addressToScriptHash(ADDRESS, "mainnet"),
+    list.scripthashes[0]?.slice(0, 16) + "…",
+  );
+  check(
+    "the watch list carries no secret",
+    !JSON.stringify(list).toLowerCase().includes("mnemonic"),
   );
 
-  // Metadata envelope: a `gly` push followed by CBOR. Both push-length forms
-  // (1-byte and 0x4d little-endian 2-byte) must decode — the byte/char index
-  // slip and the endianness slip each silently broke every envelope once.
-  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const smallPayload = { v: 1, p: [2], name: "Test Glyph", main: { t: "image/png", b: pngBytes } };
-  const toHex = (u: Uint8Array) => Buffer.from(u).toString("hex");
-  const smallCbor = toHex(cborEncode(smallPayload));
-  const rawSmall = "00".repeat(8) + "03676c79" + (smallCbor.length / 2).toString(16).padStart(2, "0") + smallCbor + "00".repeat(4);
-  const decodedSmall = glyphs.extractGlyphPayload(rawSmall);
-  check(
-    "extractGlyphPayload decodes a 1-byte-push envelope",
-    decodedSmall !== null && (decodedSmall as { name?: string }).name === "Test Glyph",
-  );
-  const bigPayload = { ...smallPayload, desc: "x".repeat(200) };
-  const bigCbor = toHex(cborEncode(bigPayload));
-  const bigLen = bigCbor.length / 2;
-  const rawBig =
-    "00".repeat(8) + "03676c79" + "4d" +
-    (bigLen & 0xff).toString(16).padStart(2, "0") +
-    ((bigLen >> 8) & 0xff).toString(16).padStart(2, "0") +
-    bigCbor + "00".repeat(4);
-  check(
-    "extractGlyphPayload decodes a 0x4d little-endian push",
-    glyphs.extractGlyphPayload(rawBig) !== null,
-  );
-  check(
-    "a bare mint (no envelope) yields null, not an error",
-    glyphs.extractGlyphPayload("00".repeat(64)) === null,
-  );
-
-  // Icon boundary: only raster MIME types may become a data: URI. SVG is an
-  // XSS surface in an extension page and must be dropped at the boundary.
-  const meta = glyphs.payloadToMetadata(decodedSmall as Record<string, unknown>);
-  check(
-    "raster icon becomes a data: URI",
-    meta.iconDataUri?.startsWith("data:image/png;base64,") === true &&
-      meta.name === "Test Glyph" &&
-      meta.protocols.includes(2),
-  );
-  const svgMeta = glyphs.payloadToMetadata({
-    p: [2],
-    main: { t: "image/svg+xml", b: new Uint8Array([0x3c, 0x73, 0x76, 0x67]) },
-  });
-  check("SVG icon is dropped", svgMeta.iconDataUri === undefined);
-  const hugeMeta = glyphs.payloadToMetadata({
-    p: [2],
-    main: { t: "image/png", b: new Uint8Array(glyphs.MAX_ICON_BYTES + 1) },
-  });
-  check("oversize icon is dropped", hugeMeta.iconDataUri === undefined);
-  // Funding safety: token-carrying outputs must never reach the fee selector,
-  // and a token send with no token-free RXD at the owner address must refuse.
-  const tokenUtxo: glyphs.TokenUtxo = {
-    txid: "c3".repeat(32),
-    vout: 0,
-    value: 1_000n,
-    height: 400_000,
-    script: nftScript(k0.address, packRef(refTxid, 0)),
-    ref: packRef(refTxid, 0),
-    refDisplay: `${refTxid}:0`,
-    kind: "nft",
-    ownerAddress: k0.address,
-    ownerWif: k0.wif,
-    ownerIndex: 0,
-    ownerChange: 0,
-  };
-  const token: glyphs.TokenBalance = {
-    ref: tokenUtxo.ref,
-    refDisplay: tokenUtxo.refDisplay,
-    kind: "nft",
-    amount: 1n,
-    lockedPhotons: tokenUtxo.value,
-    utxos: [tokenUtxo],
-  };
-  const funding = glyphs.tokenFreeFunding(scan, k0.address);
-  check("tokenFreeFunding keeps plain RXD", funding.length === 1);
-  const poisonedScan = {
-    ...scan,
-    utxos: [
-      ...scan.utxos,
-      { ...scan.utxos[0], txid: "d4".repeat(32), refs: [`${refTxid}i0`] },
-    ],
-  };
-  check(
-    "tokenFreeFunding screens out ref-carrying outputs",
-    glyphs.tokenFreeFunding(poisonedScan, k0.address).length === 1,
-  );
-  const fee = glyphs.estimateTokenSendFee(scan, token, null, 10_000n);
-  check(
-    "estimateTokenSendFee produces a positive fee when funded",
-    fee !== null && fee > 0n,
-    fee === null ? "null" : `${fee} photons`,
-  );
-  const emptyScan = { ...scan, utxos: [], confirmed: 0n, unconfirmed: 0n, total: 0n };
-  check(
-    "estimateTokenSendFee is null with no funding",
-    glyphs.estimateTokenSendFee(emptyScan, token, null, 10_000n) === null,
-  );
-
-  const fakeClient = {} as unknown as InstanceType<typeof sdk.ElectrumClient>;
-  let wholeGuard = "";
-  try {
-    await glyphs.sendWholeToken({
-      client: fakeClient,
-      scan: emptyScan,
-      token,
-      to: wallet.deriveKey(5).address,
-    });
-  } catch (e) {
-    wholeGuard = (e as Error).message;
-  }
-  check(
-    "sendWholeToken refuses without token-free fee funding",
-    wholeGuard.includes("No token-free RXD"),
-    wholeGuard,
-  );
-
-  const ftToken: glyphs.TokenBalance = { ...token, kind: "ft", amount: 1_000n };
-  const ftGuard = async (amount: bigint) => {
-    try {
-      await glyphs.sendFtAmount({
-        client: fakeClient,
-        scan,
-        token: ftToken,
-        to: wallet.deriveKey(5).address,
-        amount,
-      });
-      return "";
-    } catch (e) {
-      return (e as Error).message;
-    }
-  };
-  check("sendFtAmount refuses zero", (await ftGuard(0n)).includes("greater than zero"));
-  check("sendFtAmount refuses over-balance", (await ftGuard(2_000n)).includes("You hold"));
-  check(
-    "sendFtAmount refuses sub-dust (the exact-balance trap)",
-    (await ftGuard(DUST_LIMIT - 1n)).includes("Minimum send"),
-  );
-
-  // Live subscriptions: includeTokens must add the two zeroed-ref hashes per
-  // used address, and the background watch list must carry the same set.
-  const { watchWalletAddresses } = await import("../src/lib/liveUpdates");
-  const subscribed: string[] = [];
-  const watcher = {
-    subscribe: async (target: string) => {
-      subscribed.push(target);
-      return null;
-    },
-    unsubscribe: async () => undefined,
-  };
-  const watchAddresses = [
+  // Incoming tokens are listed under the zeroed-ref hashes of the watched
+  // addresses, the next fresh ones included: a token is as likely as a payment to
+  // arrive there. The popup watches those too (liveUpdates includeTokens).
+  const hashes = tokenScriptHashesFor(k0.address);
+  const fresh = tokenScriptHashesFor(wallet.deriveKey(1).address);
+  const tokenList = watch.buildWatchList("wss://electrumx.example.org:50022", [
     { key: k0, used: true, change: 0 },
     { key: wallet.deriveKey(1), used: false, change: 0 },
-  ];
-  const handle = await watchWalletAddresses(watcher, watchAddresses, () => {}, {
-    includeTokens: true,
-  });
-  check(
-    "includeTokens subscribes the zeroed-ref hashes too",
-    handle.subscribed.includes(hashes[0].hash) &&
-      handle.subscribed.includes(hashes[1].hash) &&
-      handle.subscribed.includes(k0.address),
-    `${handle.subscribed.length} subscribed`,
-  );
-  await handle.dispose();
-  const { buildWatchList } = await import("../src/lib/watchList");
-  const list = buildWatchList("wss://electrumx.example.org:50022", watchAddresses);
+  ]);
   check(
     "background watch list carries the token hashes",
-    list.scripthashes.includes(hashes[0].hash) &&
-      list.scripthashes.includes(hashes[1].hash) &&
-      list.scripthashes.length === list.addresses.length + 2,
-    `${list.scripthashes.length} scripthashes`,
+    tokenList.scripthashes.includes(hashes[0].hash) &&
+      tokenList.scripthashes.includes(hashes[1].hash) &&
+      tokenList.scripthashes.includes(fresh[0].hash) &&
+      tokenList.scripthashes.includes(fresh[1].hash) &&
+      tokenList.scripthashes.length === tokenList.addresses.length * 3,
+    `${tokenList.scripthashes.length} scripthashes`,
   );
 
-  // Coin-type detection (1.3.1): the chain is asked which address set a phrase
-  // uses. A fake client answers history only for the legacy set's addresses.
-  const { detectCoinType } = await import("../src/lib/wallet");
-  const legacyWallet = HDWallet.fromMnemonic(MNEMONIC, { network: "mainnet", coinType: 0 });
-  const legacyAddresses = new Set(
-    [0, 1].flatMap((change) =>
-      legacyWallet.deriveRange(0, 20, change).map((k) => k.address),
-    ),
-  );
-  const historyClient = {
-    getHistory: async (address: string) =>
-      legacyAddresses.has(address) ? [{ tx_hash: "e5".repeat(32), height: 1 }] : [],
-  } as unknown as InstanceType<typeof sdk.ElectrumClient>;
-  const guess = await detectCoinType(historyClient, MNEMONIC, "mainnet");
+  watch.saveWatchList(list);
+  const restored = watch.loadWatchList();
   check(
-    "detectCoinType picks the legacy set when only it has activity",
-    guess.coinType === 0 && !guess.inconclusive && guess.hits[0] > 0 && guess.hits[512] === 0,
-    `hits 0=${guess.hits[0]} 512=${guess.hits[512]}`,
+    "watch list round-trips through storage",
+    restored?.endpoint === list.endpoint &&
+      restored?.scripthashes.join(",") === list.scripthashes.join(","),
   );
-  const deadClient = {
-    getHistory: async () => {
-      throw new Error("unreachable");
-    },
-  } as unknown as InstanceType<typeof sdk.ElectrumClient>;
-  const inconclusive = await detectCoinType(deadClient, MNEMONIC, "mainnet");
-  check(
-    "an unreachable server is inconclusive, not 'empty'",
-    inconclusive.inconclusive && inconclusive.coinType === 512,
+
+  // Corrupt or hostile entries must be refused, not connected to.
+  storage.setItem("rxd.watch.list", "{not json");
+  check("malformed watch list rejected", watch.loadWatchList() === null);
+  storage.setItem(
+    "rxd.watch.list",
+    JSON.stringify({ endpoint: "ws://insecure.example", scripthashes: ["00".repeat(32)] }),
   );
+  check("non-wss endpoint rejected", watch.loadWatchList() === null);
+  storage.setItem(
+    "rxd.watch.list",
+    JSON.stringify({ endpoint: "wss://ok.example:50022", scripthashes: ["nothex"] }),
+  );
+  check("non-hex scripthash rejected", watch.loadWatchList() === null);
+
+  watch.clearWatchList();
+  check("clearing removes the watch list", watch.loadWatchList() === null);
+
+  check("background watching defaults to on", watch.loadWatchEnabled() === true);
+  watch.saveWatchEnabled(false);
+  check("watching can be turned off", watch.loadWatchEnabled() === false);
+  watch.saveWatchEnabled(true);
+
+  storage.__resetForTests();
 }
 
 console.log(`\n${failures === 0 ? "ALL BROWSER-PATH CHECKS PASSED" : failures + " CHECK(S) FAILED"}`);
 process.exit(failures === 0 ? 0 : 1);
-

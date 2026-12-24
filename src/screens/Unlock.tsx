@@ -1,29 +1,33 @@
-import { useState } from "react";
-import { deleteVault } from "../lib/vault";
+import { useRef, useState } from "react";
 import BrandMark from "../components/BrandMark";
 
 /**
- * Passphrase unlock.
- *
- * The Android build offered a biometric here. A browser extension has no
- * equivalent: there is no Keystore-backed key bound to a hardware biometric, and
- * the WebAuthn/passkey path proves possession of a credential but cannot decrypt
- * a locally stored key without an authenticator that supports the hmac-secret
- * extension — not something to pretend works on an arbitrary machine. The
- * encrypted vault and its passphrase are therefore the only door, which is why
- * the passphrase minimum is 12 characters and the KDF cost is high.
+ * Passphrase unlock. The Android build also offers a biometric here; a browser
+ * has no key store that a biometric unlocks, so the passphrase is the only door.
  */
 export default function Unlock({
+  notice,
   onUnlock,
+  onDelete,
 }: {
+  /** Why setup could not open the wallet it saved, if that is how we got here. */
+  notice?: string;
   onUnlock: (passphrase: string) => Promise<void>;
+  onDelete: () => Promise<void>;
 }) {
   const [passphrase, setPassphrase] = useState("");
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
   const [confirmWipe, setConfirmWipe] = useState(false);
+  /**
+   * An unlock is running. A ref, not `working`: two Enter presses arrive before
+   * a re-render, and each opened a session whose connection outlived the lock.
+   */
+  const unlocking = useRef(false);
 
   async function submit() {
+    if (unlocking.current) return;
+    unlocking.current = true;
     setError("");
     setWorking(true);
     try {
@@ -32,6 +36,8 @@ export default function Unlock({
       setError((e as Error).message);
       setPassphrase("");
       setWorking(false);
+    } finally {
+      unlocking.current = false;
     }
   }
 
@@ -43,14 +49,15 @@ export default function Unlock({
       >
         <BrandMark />
         <div>
-          <div style={{ fontWeight: 700, fontSize: 20 }}>Welcome back</div>
-          <div style={{ color: "var(--text-faint)", fontSize: 13 }}>
+          <div style={{ fontWeight: 700, fontSize: "var(--text-xl)" }}>Welcome back</div>
+          <div style={{ color: "var(--text-faint)", fontSize: "var(--text-sm)" }}>
             Enter your passphrase to unlock
           </div>
         </div>
       </div>
 
       <div className="content" style={{ justifyContent: "flex-end", gap: 14 }}>
+        {notice && <div className="notice">{notice}</div>}
         <div className="field">
           <label>Passphrase</label>
           <input
@@ -79,7 +86,7 @@ export default function Unlock({
 
         {confirmWipe ? (
           <div className="danger-zone stack">
-            <div style={{ fontSize: 13 }}>
+            <div style={{ fontSize: "var(--text-sm)" }}>
               This permanently deletes the wallet from this browser. You can only
               get your funds back with your written recovery phrase.
             </div>
@@ -92,10 +99,7 @@ export default function Unlock({
               </button>
               <button
                 className="btn danger"
-                onClick={() => {
-                  deleteVault();
-                  window.location.reload();
-                }}
+                onClick={() => void onDelete()}
               >
                 Delete wallet
               </button>

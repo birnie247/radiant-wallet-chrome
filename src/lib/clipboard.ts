@@ -1,11 +1,10 @@
 /**
- * Clipboard writes for the extension popup.
+ * Clipboard writes for the WebView.
  *
- * `navigator.clipboard` needs a secure context. An extension page is one, but a
- * denied permission or a focus race (the popup loses focus the moment another
- * window is clicked) still throws — hence the textarea fallback. The boolean
- * return matters: callers must not say "Copied" when nothing reached the
- * clipboard.
+ * `navigator.clipboard` needs a secure context. Capacitor serves the app from
+ * `https://localhost`, so it is normally there, but an older WebView or a denied
+ * permission still throws — hence the textarea fallback. The boolean return
+ * matters: callers must not say "Copied" when nothing reached the clipboard.
  */
 export async function copyText(text: string): Promise<boolean> {
   try {

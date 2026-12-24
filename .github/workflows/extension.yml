@@ -28,6 +28,10 @@ jobs:
       - name: Browser crypto and wallet checks
         run: npm run check:browser
 
+      # Recipients and .rxd names, the token helpers, colours and icons.
+      - name: Name, token and UI checks
+        run: npm run check:names && npm run check:glyphs && npm run check:ui
+
       - name: Build
         run: npm run build
 
@@ -43,6 +47,12 @@ jobs:
       # popup. Requires Chrome 137+ for the Extensions CDP domain.
       - name: Extension load check
         run: npm run check:extension
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+
+      # The built popup driven through its flows, against simulated servers.
+      - name: App flow checks
+        run: npm run check:flows
         env:
           CHROME_PATH: /usr/bin/google-chrome
 
