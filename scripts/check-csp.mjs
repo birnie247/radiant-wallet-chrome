@@ -9,8 +9,9 @@
  * assumption that should be measured rather than reasoned about — a failure here
  * would be invisible until a real user opened the popup.
  *
- * So: serve dist/ with a CSP matching MV3, drive a real Chrome over the DevTools
- * protocol, create a wallet through the UI, and assert that
+ * So: serve dist/ with the policy the manifest declares for extension pages,
+ * drive a real Chrome over the DevTools protocol, create a wallet through the
+ * UI, and assert that
  *
  *   • the app mounted at all,
  *   • no CSP violation or uncaught exception was logged,
@@ -32,10 +33,6 @@ const DIST = process.argv.includes("--dist")
 const PORT = 4190;
 const DEBUG_PORT = 9339;
 
-/** Mirrors MV3's default extension-page policy (plus explicit style/img/font). */
-const CSP =
-  "script-src 'self'; object-src 'self'; img-src 'self' data:; " +
-  "font-src 'self' data:; style-src 'self' 'unsafe-inline'";
 
 const CHROME_CANDIDATES = [
   // CI sets this (Linux runners do not use the Windows paths below).
@@ -67,6 +64,14 @@ if (!existsSync(join(DIST, "popup.html"))) {
   process.exit(1);
 }
 
+/** The policy Chrome will apply to the popup: the one in the built manifest. */
+const CSP = JSON.parse(readFileSync(join(DIST, "manifest.json"), "utf8"))
+  .content_security_policy?.extension_pages;
+if (!CSP) {
+  console.error("✗ the manifest declares no content_security_policy.extension_pages");
+  process.exit(1);
+}
+
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://localhost:${PORT}`);
   const rel = url.pathname === "/" ? "/popup.html" : url.pathname;
@@ -83,7 +88,7 @@ const server = createServer((req, res) => {
 });
 
 await new Promise((resolve) => server.listen(PORT, "127.0.0.1", resolve));
-console.log(`serving ${DIST}/ with MV3-style CSP on :${PORT}`);
+console.log(`serving ${DIST}/ with the manifest's policy on :${PORT}`);
 
 const profile = mkdtempSync(join(tmpdir(), "rxd-ext-csp-"));
 const proc = spawn(
@@ -275,6 +280,20 @@ check(
     Math.round(layout?.bodyHeight ?? 0) === 600,
   `${layout?.bodyWidth}x${layout?.bodyHeight}`,
 );
+
+// 3b. The theme script (public/theme.js) is an external classic script in the
+//     head: it must run under the policy and set the theme before the app does.
+await evaluate(`localStorage.setItem('rxd.display.theme', 'light')`);
+await send("Page.addScriptToEvaluateOnNewDocument", {
+  // What theme.js left on <html>, read when parsing ends: before the app's
+  // module scripts run, which put the stored setting there themselves.
+  source:
+    "document.addEventListener('readystatechange', () => { if (document.readyState === 'interactive') window.__themeAtParse = document.documentElement.getAttribute('data-theme'); });",
+});
+await send("Page.reload", { ignoreCache: true });
+await sleep(1500);
+const themeAtParse = await evaluate(`window.__themeAtParse`).catch(() => undefined);
+check("theme script runs under the policy", themeAtParse === "light", String(themeAtParse));
 
 // 4. Nothing that looks like a CSP refusal. The browser's automatic
 //    /favicon.ico request 404s against any static server; it is not an app fault.

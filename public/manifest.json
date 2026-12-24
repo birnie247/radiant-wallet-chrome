@@ -27,5 +27,8 @@
   "permissions": [
     "storage",
     "offscreen"
-  ]
+  ],
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' wss: https://api.coingecko.com https://api.coinpaprika.com https://rxdexplorer.com https://radiantcore.org; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
+  }
 }
