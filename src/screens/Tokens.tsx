@@ -1,5 +1,6 @@
-import { formatRxd, shortId } from "../lib/money";
+import { formatTokenUnits, shortId } from "../lib/money";
 import TokenIcon from "../components/TokenIcon";
+import { Icon } from "../components/Icon";
 import type { Nav } from "../types";
 
 /**
@@ -12,9 +13,6 @@ export default function Tokens({ nav }: { nav: Nav }) {
   return (
     <div className="app">
       <div className="topbar">
-        <button className="icon-btn" onClick={() => nav.go("home")}>
-          ←
-        </button>
         <h1>Glyph tokens</h1>
       </div>
 
@@ -46,9 +44,11 @@ export default function Tokens({ nav }: { nav: Nav }) {
                   <div className="sub">{shortId(token.refDisplay, 18, 6)}</div>
                 </div>
                 <div className="value">
-                  {token.kind === "nft" ? "NFT" : formatRxd(token.amount, 8)}
+                  {token.kind === "nft" ? "NFT" : formatTokenUnits(token.amount)}
                 </div>
-                <span className="row-chevron">›</span>
+                <span className="row-chevron">
+                  <Icon name="next" size={16} />
+                </span>
               </button>
             ))}
           </div>

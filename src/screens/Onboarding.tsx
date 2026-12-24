@@ -9,12 +9,25 @@ import {
 } from "../lib/vault";
 import { detectSeedDerivation, type CoinTypeGuess } from "../lib/wallet";
 import { getPreferredServer } from "../lib/servers";
+import { useBack } from "../lib/back";
 import BrandMark from "../components/BrandMark";
+import { Icon } from "../components/Icon";
 
-type Step = "welcome" | "create" | "restore" | "passphrase";
+type Step = "welcome" | "create" | "check" | "restore" | "passphrase";
 
 function normaliseMnemonic(input: string): string {
   return input.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/** `count` different word positions, chosen at random, in order. */
+function pickPositions(length: number, count: number): number[] {
+  const picked = new Set<number>();
+  const random = new Uint32Array(1);
+  while (picked.size < count) {
+    crypto.getRandomValues(random);
+    picked.add(random[0] % length);
+  }
+  return [...picked].sort((a, b) => a - b);
 }
 
 export default function Onboarding({
@@ -24,7 +37,19 @@ export default function Onboarding({
 }) {
   const [step, setStep] = useState<Step>("welcome");
   const [mnemonic, setMnemonic] = useState("");
+  /**
+   * The phrase Create generated, kept for the whole setup: a fresh one on every
+   * visit made the words written down on a first pass stop matching.
+   */
+  const [created, setCreated] = useState("");
+  /** The word positions the backup check asks for, and what was typed. */
+  const [checkPositions, setCheckPositions] = useState<number[]>([]);
+  const [checkWords, setCheckWords] = useState<string[]>([]);
   const [restoreInput, setRestoreInput] = useState("");
+  /** Restore extras: a BIP39 passphrase ("25th word") and a BIP44 account. */
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [bip39Passphrase, setBip39Passphrase] = useState("");
+  const [accountText, setAccountText] = useState("0");
   /**
    * Where the phrase came from. A restore has to ask the chain which address
    * set it belongs to; a new wallet is always the current coin type.
@@ -44,14 +69,41 @@ export default function Onboarding({
     setError("");
     setOrigin("create");
     setDetected(null);
-    setMnemonic(HDWallet.generateMnemonic());
+    const phrase = created || HDWallet.generateMnemonic();
+    setCreated(phrase);
+    setMnemonic(phrase);
     setSavedSeed(false);
     setStep("create");
+  }
+
+  /** Ask for three words of the phrase back before going on. */
+  function startCheck() {
+    setError("");
+    setCheckPositions(pickPositions(words.length, 3));
+    setCheckWords(["", "", ""]);
+    setStep("check");
+  }
+
+  function checkBackup() {
+    const matches = checkPositions.every(
+      (position, i) => normaliseMnemonic(checkWords[i] ?? "") === words[position],
+    );
+    if (!matches) {
+      setError(
+        "Those words don't match your recovery phrase. Check what you wrote down, or go back to see it again.",
+      );
+      return;
+    }
+    setError("");
+    leaveSensitive("passphrase");
   }
 
   function startRestore() {
     setError("");
     setRestoreInput("");
+    setAdvancedOpen(false);
+    setBip39Passphrase("");
+    setAccountText("0");
     setOrigin("restore");
     setDetected(null);
     setStep("restore");
@@ -60,6 +112,15 @@ export default function Onboarding({
   function leaveSensitive(next: Step) {
     setStep(next);
   }
+
+  // Android's Back does what the arrow on each step does; nothing while one is working.
+  useBack(step !== "welcome", () => {
+    if (working) return true;
+    if (step === "check") setStep("create");
+    else if (step === "passphrase") setStep("welcome");
+    else leaveSensitive("welcome");
+    return true;
+  });
 
   async function acceptRestore() {
     const candidate = normaliseMnemonic(restoreInput);
@@ -78,6 +139,11 @@ export default function Onboarding({
       );
       return;
     }
+    const account = restoreAccount();
+    if (account === null) {
+      setError("The account is a whole number from 0 to 2147483647.");
+      return;
+    }
     setError("");
     setMnemonic(candidate);
 
@@ -90,6 +156,8 @@ export default function Onboarding({
     try {
       const guess = await detectSeedDerivation(candidate, {
         network: "mainnet",
+        bip39Passphrase,
+        account,
         // Probe through the same server the wallet will use, so the answer and
         // the balance that follows come from one source.
         server: getPreferredServer() || undefined,
@@ -102,6 +170,14 @@ export default function Onboarding({
     }
 
     await leaveSensitive("passphrase");
+  }
+
+  /** The account typed on the restore screen, or null when it is not one. */
+  function restoreAccount(): number | null {
+    const text = accountText.trim();
+    if (!/^\d{1,10}$/.test(text)) return null;
+    const account = Number(text);
+    return account <= 0x7fffffff ? account : null;
   }
 
   async function finish() {
@@ -129,6 +205,11 @@ export default function Onboarding({
         ...(origin === "restore" && detected?.coinType === LEGACY_COIN_TYPE
           ? { coinType: LEGACY_COIN_TYPE }
           : {}),
+        // Stored only when used, so a wallet without them is unchanged.
+        ...(origin === "restore" && bip39Passphrase ? { bip39Passphrase } : {}),
+        ...(origin === "restore" && (restoreAccount() ?? 0) > 0
+          ? { account: restoreAccount() ?? 0 }
+          : {}),
       };
       await saveVault(passphrase, secrets);
       await onReady(secrets);
@@ -149,7 +230,7 @@ export default function Onboarding({
   const detectionNote = (() => {
     if (origin !== "restore" || !detected) return "";
     if (detected.inconclusive) {
-      return "Couldn't reach a Radiant server to check which address set this phrase uses, so it will use the current one (m/44'/512'). Nothing is lost either way: if the wallet looks empty, Settings → Derivation can switch address sets.";
+      return "Couldn't get a full answer from a Radiant server about which address set this phrase uses, so it will use the current one (m/44'/512'). Nothing is lost either way: if the wallet looks empty, Settings → Derivation can switch address sets.";
     }
     if (detected.coinType === LEGACY_COIN_TYPE) {
       return "This phrase has activity on the older address set (m/44'/0'), so Lumen will use that one — it is where your funds are.";
@@ -168,9 +249,9 @@ export default function Onboarding({
         >
           <BrandMark />
           <div>
-            <div style={{ fontWeight: 700, fontSize: 22 }}>Lumen RXD Wallet</div>
-            <div style={{ color: "var(--text-faint)", fontSize: 13 }}>
-              Non-custodial RXD · keys stay on this device
+            <div style={{ fontWeight: 700, fontSize: "var(--text-xl)" }}>Lumen RXD Wallet</div>
+            <div style={{ color: "var(--text-faint)", fontSize: "var(--text-sm)" }}>
+              Non-custodial RXD · keys stay in this browser
             </div>
           </div>
         </div>
@@ -188,6 +269,7 @@ export default function Onboarding({
           <button className="btn" onClick={() => void startRestore()}>
             Restore from recovery phrase
           </button>
+          {error && <div className="error">{error}</div>}
         </div>
       </div>
     );
@@ -199,9 +281,10 @@ export default function Onboarding({
         <div className="topbar">
           <button
             className="icon-btn"
+            aria-label="Back"
             onClick={() => void leaveSensitive("welcome")}
           >
-            ←
+            <Icon name="back" />
           </button>
           <h1>Back up your wallet</h1>
         </div>
@@ -227,15 +310,55 @@ export default function Onboarding({
               onChange={(e) => setSavedSeed(e.target.checked)}
               style={{ width: 22, height: 22, flex: "0 0 auto" }}
             />
-            <div className="grow" style={{ fontSize: 14 }}>
+            <div className="grow" style={{ fontSize: "var(--text-md)" }}>
               I have written down my recovery phrase
             </div>
           </label>
           <button
             className="btn primary"
             disabled={!savedSeed}
-            onClick={() => void leaveSensitive("passphrase")}
+            onClick={startCheck}
           >
+            Continue
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (step === "check") {
+    return (
+      <div className="app">
+        <div className="topbar">
+          <button className="icon-btn" aria-label="Back" onClick={() => setStep("create")}>
+            <Icon name="back" />
+          </button>
+          <h1>Check your backup</h1>
+        </div>
+        <div className="content">
+          <div className="hint">
+            Type these words from the recovery phrase you wrote down, so a
+            mistake in your backup shows up now rather than when you need it.
+          </div>
+          {checkPositions.map((position, i) => (
+            <div className="field" key={position}>
+              <label>Word {position + 1}</label>
+              <input
+                className="mono"
+                value={checkWords[i] ?? ""}
+                onChange={(e) =>
+                  setCheckWords((current) =>
+                    current.map((word, j) => (j === i ? e.target.value : word)),
+                  )
+                }
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+              />
+            </div>
+          ))}
+          {error && <div className="error">{error}</div>}
+          <button className="btn primary" onClick={() => void checkBackup()}>
             Continue
           </button>
         </div>
@@ -249,9 +372,11 @@ export default function Onboarding({
         <div className="topbar">
           <button
             className="icon-btn"
+            aria-label="Back"
             onClick={() => void leaveSensitive("welcome")}
+            disabled={working}
           >
-            ←
+            <Icon name="back" />
           </button>
           <h1>Restore wallet</h1>
         </div>
@@ -268,14 +393,52 @@ export default function Onboarding({
               autoCorrect="off"
               spellCheck={false}
             />
-            <div className="hint">
-              12–24 words separated by spaces. Radiant uses the standard BIP39
-              word list. Lumen will check the chain for this phrase and use
-              whichever address set it finds — the current m/44&apos;/512&apos;
-              or the older m/44&apos;/0&apos; used by earlier Radiant wallets.
-              Only derived addresses are sent to the server.
-            </div>
           </div>
+          <div className="hint">
+            12–24 words separated by spaces. Radiant uses the standard BIP39
+            word list. Lumen will check the chain for this phrase and use
+            whichever address set it finds — the current m/44&apos;/512&apos; or
+            the older m/44&apos;/0&apos; used by earlier Radiant wallets. Only
+            derived addresses are sent to the server.
+          </div>
+
+          {advancedOpen ? (
+            <>
+              <div className="field">
+                <label>BIP39 passphrase</label>
+                <input
+                  type="password"
+                  value={bip39Passphrase}
+                  onChange={(e) => setBip39Passphrase(e.target.value)}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                />
+                <div className="hint">
+                  Only if this phrase was set up with one, sometimes called a
+                  25th word. It is not your Lumen passphrase, and a different
+                  one opens a different, empty wallet.
+                </div>
+              </div>
+              <div className="field">
+                <label>Account</label>
+                <input
+                  value={accountText}
+                  onChange={(e) => setAccountText(e.target.value)}
+                  inputMode="numeric"
+                  autoCorrect="off"
+                />
+                <div className="hint">
+                  0 unless the wallet that made this phrase used another
+                  account: m/44&apos;/coin&apos;/account&apos;.
+                </div>
+              </div>
+            </>
+          ) : (
+            <button className="btn ghost small" onClick={() => setAdvancedOpen(true)}>
+              BIP39 passphrase or account…
+            </button>
+          )}
 
           {busyText && <div className="notice">{busyText}</div>}
           {error && <div className="error">{error}</div>}
@@ -296,16 +459,17 @@ export default function Onboarding({
       <div className="topbar">
         <button
           className="icon-btn"
+          aria-label="Back"
           onClick={() => setStep("welcome")}
           disabled={working}
         >
-          ←
+          <Icon name="back" />
         </button>
         <h1>Protect this wallet</h1>
       </div>
       <div className="content">
         <div className="hint">
-          This passphrase encrypts your recovery phrase on this device. It is
+          This passphrase encrypts your recovery phrase in this browser. It is
           never sent anywhere. If you forget it, you will need your written
           recovery phrase to get back in.
         </div>

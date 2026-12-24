@@ -24,43 +24,44 @@
  *    { v, p: [protocolIds], name, desc, attrs, main: { t: mime, b: bytes } }.
  *
  * Safety invariants:
- *   • Every TokenUtxo script is REBUILT from (address, ref) and must hash back
- *    to the zeroed scripthash we queried — a lying server cannot sneak us a
- *    foreign script to sign later.
+ *   • Every TokenUtxo script, ref and value is READ from the output in its own
+ *    transaction, whose bytes must hash to its txid, and the script must hash
+ *    back to the zeroed scripthash we queried — a lying server can neither
+ *    sneak us a foreign script to sign later nor name a ref we do not hold.
  *   • Decoded CBOR is size-capped and icons are limited to raster MIME types
- *    rendered via data: URI. SVG/markup is an extension-page XSS surface and is
+ *    rendered via data: URI. SVG/markup is a WebView XSS surface and is
  *    dropped here, at the boundary, not in the UI.
  *   • Identity is the REF, never name/ticker — two tokens can share a string.
  */
 import {
-  DUST_LIMIT,
+  buildTx,
   filterFundingCandidates,
   ftScript,
   nftScript,
-  packRef,
   parseFtScript,
   parseNftScript,
-  parseP2pkhScript,
-  p2pkhScript,
+  radiantjs,
   scriptHash,
   selectRxdFunding,
-  tokenScriptKind,
-  transferFungible,
-  transferToken,
   zeroRefs,
   type ElectrumClient,
   type NetworkName,
   type Utxo,
 } from "@radiant-core/sdk";
-import { decode as cborDecode } from "cbor-x";
+import { verifyTxid } from "./spv";
 import { getItem, keysWithPrefix, removeItem, setItem } from "./storage";
-import type { ScanResult, ScannedAddress } from "./wallet";
+import { decode as cborDecode } from "cbor-x";
+import {
+  broadcastSigned,
+  checkAddress,
+  tokenScriptHashesFor,
+  ZERO_REF,
+  type ScanResult,
+  type ScannedAddress,
+} from "./wallet";
 
-/** Ruled-out FT amounts below the dust floor — re-exported for the send UI. */
-export const FT_DUST_LIMIT = DUST_LIMIT;
-
-/** 36 zero bytes — the wildcard ref the indexer keys token scripts under. */
-export const ZERO_REF = "00".repeat(36);
+// Defined with the scan, which counts token outputs as address activity.
+export { tokenScriptHashesFor, ZERO_REF };
 
 export type TokenKind = "ft" | "nft";
 
@@ -91,6 +92,26 @@ export interface GlyphMetadata {
   attrs?: Record<string, unknown>;
   /** data: URI for a raster icon only (png/jpeg/gif/webp), size-capped. */
   iconDataUri?: string;
+}
+
+/** Glyph protocol ids (payload `p` array), as Photonic's protocols.ts numbers them. */
+const PROTOCOL_LABELS: Record<number, string> = {
+  1: "Fungible",
+  2: "Unique",
+  3: "Data",
+  4: "Mineable",
+  5: "Mutable",
+  6: "Burn",
+  7: "Container",
+  8: "Encrypted",
+  9: "Timelocked",
+  10: "Authority",
+  11: "WAVE name",
+};
+
+/** The badge for a protocol id from a payload's `p` array. */
+export function protocolLabel(id: number): string {
+  return PROTOCOL_LABELS[id] ?? `p:${id}`;
 }
 
 export interface TokenBalance {
@@ -171,87 +192,52 @@ interface TokenQuery {
 }
 
 /**
- * The zeroed-ref scripthash variants for one address. Subscribing to these
- * (in addition to the plain P2PKH hash) is what makes incoming tokens appear
- * in real time — see liveUpdates.ts.
+ * Outputs read from transactions whose bytes hashed to their txids, by
+ * "txid:vout". An output never changes, so a re-scan does not fetch it again.
  */
-export function tokenScriptHashesFor(
-  address: string,
-): { kind: TokenKind; hash: string }[] {
-  return (["nft", "ft"] as const).map((kind) => ({
-    kind,
-    hash: scriptHash(
-      zeroRefs(
-        kind === "nft"
-          ? nftScript(address, ZERO_REF)
-          : ftScript(address, ZERO_REF),
-      ),
-    ),
-  }));
-}
+const verifiedOutputs = new Map<string, { script: string; value: bigint } | null>();
 
-/**
- * Rebuild the on-chain script for a discovered UTXO and prove it belongs to
- * the query that surfaced it. Returns null when nothing matches — that means
- * the server sent a ref that does not correspond to this address/kind, which
- * must be ignored rather than trusted.
- */
-function rebuildVerifiedScript(
-  query: TokenQuery,
-  refs: { ref: string }[],
-): { script: string; ref: string; refDisplay: string } | null {
-  for (const r of refs) {
-    const parsed = parseServerRef(r.ref);
-    if (!parsed) continue;
-    const packed = packRef(parsed.txid, parsed.vout);
-    const script =
-      query.kind === "nft"
-        ? nftScript(query.entry.key.address, packed)
-        : ftScript(query.entry.key.address, packed);
-    if (scriptHash(zeroRefs(script)) === query.hash) {
-      return { script, ref: packed, refDisplay: `${parsed.txid}:${parsed.vout}` };
-    }
-  }
-  return null;
-}
-
-/**
- * CHARACTERISATION fallback for servers that don't return refs in
- * listunspent: fetch the spending tx and parse the output script locally.
- * (The verified default server DOES return refs — probe-glyphs.mjs — so this
- * path is cold in practice.)
- */
-async function resolveViaTransaction(
+async function verifiedOutput(
   client: ElectrumClient,
-  query: TokenQuery,
-  row: Utxo,
-): Promise<{ script: string; ref: string; refDisplay: string } | null> {
+  txid: string,
+  vout: number,
+): Promise<{ script: string; value: bigint } | null> {
+  const key = `${txid}:${vout}`;
+  const known = verifiedOutputs.get(key);
+  if (known !== undefined) return known;
+  let raw: unknown;
   try {
-    const raw = await client.request<string>(
-      "blockchain.transaction.get",
-      row.txid,
-      false,
-    );
-    if (typeof raw !== "string") return null;
-    // The output script is cheaper to parse via the verbose shape when the
-    // server offers it, but raw parsing needs a tx decoder — radiantjs is
-    // available through the SDK escape hatch. Keep this path minimal: it is
-    // only exercised by non-conforming servers.
-    const { radiantjs } = await import("@radiant-core/sdk");
-    const tx = new radiantjs.Transaction(raw);
-    const out = tx.outputs?.[row.vout];
-    const script: string | undefined = out?.script?.toHex?.();
-    if (!script || tokenScriptKind(script) !== query.kind) return null;
-    const parsed =
-      query.kind === "nft" ? parseNftScript(script) : parseFtScript(script);
-    if (!parsed.ref || !parsed.addressHash) return null;
-    const ours = parseP2pkhScript(p2pkhScript(query.entry.key.address));
-    if (parsed.addressHash !== ours.addressHash) return null;
-    const { txid, vout } = { txid: "", vout: 0, ...refParts(parsed.ref) };
-    return { script, ref: parsed.ref, refDisplay: `${txid}:${vout}` };
+    raw = await client.request<string>("blockchain.transaction.get", txid, false);
   } catch {
     return null;
   }
+  // Not remembered: a refusal now may be a server that answers properly later.
+  if (typeof raw !== "string" || !(await verifyTxid(raw, txid))) return null;
+  const out = new radiantjs.Transaction(raw).outputs?.[vout];
+  const result = out ? { script: out.script.toHex() as string, value: BigInt(out.satoshis) } : null;
+  if (verifiedOutputs.size >= 5_000) verifiedOutputs.clear();
+  verifiedOutputs.set(key, result);
+  return result;
+}
+
+/**
+ * The token output a listed row points at, read from its own transaction. Tokens
+ * are looked up under a script hash with the refs zeroed, so a rebuild with the
+ * ref the server names passes whatever that ref is: neither its refs nor its
+ * value are taken from the server. Null unless the output is this address's
+ * token script of the queried kind.
+ */
+async function readTokenOutput(
+  client: ElectrumClient,
+  query: TokenQuery,
+  row: Utxo,
+): Promise<{ script: string; ref: string; refDisplay: string; value: bigint } | null> {
+  const out = await verifiedOutput(client, row.txid, row.vout);
+  if (!out || scriptHash(zeroRefs(out.script)) !== query.hash) return null;
+  const { ref } = query.kind === "nft" ? parseNftScript(out.script) : parseFtScript(out.script);
+  const parts = ref ? refParts(ref) : null;
+  if (!ref || !parts) return null;
+  return { script: out.script, ref, refDisplay: `${parts.txid}:${parts.vout}`, value: out.value };
 }
 
 /** unpackRef without throwing on odd input. */
@@ -284,7 +270,7 @@ function bytesToHex(bytes: Uint8Array): string {
   return hex;
 }
 
-/** Chunked btoa — popup-safe (no Buffer global, see history.ts). */
+/** Chunked btoa — WebView-safe (no Buffer global, see history.ts). */
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
   const CHUNK = 0x8000;
@@ -295,9 +281,6 @@ function bytesToBase64(bytes: Uint8Array): string {
 }
 
 /* ---------------------------------------------------- metadata layer ---- */
-
-/** `gly` magic as it appears in the reveal's input script: push(3) "gly". */
-export const GLYPH_MAGIC_PUSH = "03676c79";
 
 /** Cap before CBOR-decoding — glyph data can embed megabytes of icon blobs. */
 export const MAX_PAYLOAD_BYTES = 2_000_000;
@@ -313,62 +296,40 @@ export const ALLOWED_ICON_MIME = new Set([
   "image/webp",
 ]);
 
-/**
- * Extract the CBOR glyph payload from a raw transaction hex, scanning every
- * `gly` magic occurrence (a copy could plausibly appear inside payload bytes
- * of an earlier multi-envelope input). Pure and offline — unit-testable.
- */
-export function extractGlyphPayload(
-  rawTxHex: string,
-): Record<string, unknown> | null {
-  const hex = rawTxHex.toLowerCase();
-  let from = 0;
-  for (;;) {
-    const at = hex.indexOf(GLYPH_MAGIC_PUSH, from);
-    if (at < 0) return null;
-    // `at` is a CHAR index and the magic is 8 chars (4 bytes), so the next
-    // BYTE index is (at + 8) / 2 — decodePayload indexes bytes, not chars.
-    // (Caught by scripts/glyph-helper-check.ts: a whole-byte slip here made
-    // every envelope unparseable despite the live probe's own decoder.)
-    const payload = decodePayload(hex, (at + GLYPH_MAGIC_PUSH.length) / 2);
-    if (payload) return payload;
-    from = at + 8; // skip past this occurrence, try the next
-  }
-}
+/** Attributes come from whoever minted the token: keep a few, short and plain. */
+const MAX_ATTRS = 32;
+const MAX_ATTR_TEXT = 200;
 
-function decodePayload(
-  hex: string,
-  start: number,
+/**
+ * The glyph payload a reveal transaction carries for the ref at `commit`: the
+ * push that follows `gly` in the input that spends that outpoint. That input is
+ * the only one read, so the work stays linear in the transaction's size, each
+ * item of a batch reveal gets its own payload, and a payload elsewhere in the
+ * transaction is not taken for this token's. radiantjs reads every push form,
+ * OP_PUSHDATA1 included. Pure and offline — unit-testable.
+ */
+export function extractRevealPayload(
+  rawTxHex: string,
+  commit: { txid: string; vout: number },
 ): Record<string, unknown> | null {
-  const byteAt = (i: number) => parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  let length: number;
-  if (start * 2 + 2 > hex.length) return null;
-  const head = byteAt(start);
-  if (head <= 0x4b) {
-    length = head;
-    start += 1;
-  } else if (head === 0x4d) {
-    if ((start + 3) * 2 + 2 > hex.length) return null;
-    // 2-byte push length is little-endian on-chain (low byte first) — the
-    // reversed order here would silently fail every 76…255-byte payload.
-    length = byteAt(start + 1) | (byteAt(start + 2) << 8);
-    start += 3;
-  } else if (head === 0x4e) {
-    if ((start + 5) * 2 + 2 > hex.length) return null;
-    length =
-      byteAt(start + 1) |
-      (byteAt(start + 2) << 8) |
-      (byteAt(start + 3) << 16) |
-      (byteAt(start + 4) << 24);
-    start += 5;
-  } else {
-    return null; // push > 0x18 MB never carries a sane glyph payload
-  }
-  if (length === 0 || length > MAX_PAYLOAD_BYTES) return null;
-  const payloadHex = hex.slice(start * 2, start * 2 + length * 2);
-  if (payloadHex.length < length * 2) return null;
+  let tx: { inputs: { prevTxId: Uint8Array; outputIndex: number; script?: { chunks?: { opcodenum: number; buf?: Uint8Array }[] } }[] };
   try {
-    const decoded = cborDecode(hexToBytes(payloadHex)) as unknown;
+    tx = new radiantjs.Transaction(rawTxHex);
+  } catch {
+    return null;
+  }
+  const input = tx.inputs.find(
+    (i) =>
+      bytesToHex(i.prevTxId) === commit.txid.toLowerCase() && i.outputIndex === commit.vout,
+  );
+  const chunks = input?.script?.chunks ?? [];
+  const magic = chunks.findIndex(
+    (c) => c.opcodenum === 3 && c.buf !== undefined && bytesToHex(c.buf) === "676c79",
+  );
+  const body = magic >= 0 ? chunks[magic + 1]?.buf : undefined;
+  if (!body || body.length === 0 || body.length > MAX_PAYLOAD_BYTES) return null;
+  try {
+    const decoded = cborDecode(body) as unknown;
     return isGlyphObject(decoded) ? decoded : null;
   } catch {
     return null;
@@ -411,7 +372,17 @@ export function payloadToMetadata(
     payload.attrs !== null &&
     !Array.isArray(payload.attrs)
   ) {
-    meta.attrs = payload.attrs as Record<string, unknown>;
+    // Big integers decode as BigInt, which JSON cannot store: as text they can
+    // be cached and shown. Nested values are dropped.
+    const attrs: Record<string, string | number | boolean> = {};
+    for (const [key, value] of Object.entries(payload.attrs).slice(0, MAX_ATTRS)) {
+      const plain = typeof value === "bigint" ? value.toString() : value;
+      if (typeof plain === "string") attrs[key.slice(0, 64)] = plain.slice(0, MAX_ATTR_TEXT);
+      else if (typeof plain === "boolean" || (typeof plain === "number" && Number.isFinite(plain))) {
+        attrs[key.slice(0, 64)] = plain;
+      }
+    }
+    if (Object.keys(attrs).length > 0) meta.attrs = attrs;
   }
 
   const byteString = (v: unknown): Uint8Array | null =>
@@ -458,8 +429,6 @@ function isCacheable(meta: GlyphMetadata): boolean {
 
 export function loadCachedMetadata(refDisplay: string): GlyphMetadata | null {
   try {
-    // The extension's storage shim (see storage.ts) replaces localStorage:
-    // synchronous reads from a mirror of chrome.storage.local.
     const raw = getItem(cacheKey(refDisplay));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as GlyphMetadata;
@@ -467,22 +436,27 @@ export function loadCachedMetadata(refDisplay: string): GlyphMetadata | null {
       ? parsed
       : null;
   } catch {
-    return null; // quota / corrupt entry / no chrome API — all fine
+    return null; // private mode / quota / corrupt entry / SSR — all fine
   }
 }
 
 export function cacheMetadata(refDisplay: string, meta: GlyphMetadata): void {
   if (!isCacheable(meta)) return;
+  // An entry that cannot be serialised is skipped: the quota path below wipes
+  // every entry, and it used to run for this too.
+  let json: string;
   try {
-    setItem(cacheKey(refDisplay), JSON.stringify(meta));
+    json = JSON.stringify(meta);
   } catch {
-    // Quota: drop every glyph entry (cheap re-fetch) and retry once. In the
-    // extension writes are fire-and-forget (storage.ts), so this is a safeguard
-    // rather than the common path — chrome.storage.local's 10 MB quota is far
-    // above the 300 KB icon cap.
+    return;
+  }
+  try {
+    setItem(cacheKey(refDisplay), json);
+  } catch {
+    // Quota: drop every glyph entry (cheap re-fetch) and retry once.
     try {
       for (const k of keysWithPrefix(CACHE_PREFIX)) removeItem(k);
-      setItem(cacheKey(refDisplay), JSON.stringify(meta));
+      setItem(cacheKey(refDisplay), json);
     } catch {
       /* give up silently — metadata is cosmetic */
     }
@@ -492,7 +466,9 @@ export function cacheMetadata(refDisplay: string, meta: GlyphMetadata): void {
 /**
  * Best-effort metadata fetch for one ref: cached → ref.get → tx.get → CBOR.
  * Never throws: a bare mint (no envelope, e.g. probe tx 5eeb0648…) or a dead
- * server yields null and the UI falls back to "<Unnamed glyph>" + refDisplay.
+ * server yields no name, and the UI falls back to "<Unnamed glyph>" + refDisplay.
+ * A real reveal with no usable payload is remembered as such, so it is not read
+ * again on every refresh; a failed request or a forged body is not.
  */
 export async function fetchGlyphMetadata(
   client: ElectrumClient,
@@ -518,11 +494,12 @@ export async function fetchGlyphMetadata(
     .request<string>("blockchain.transaction.get", loc.tx_hash, false)
     .catch(() => null);
   if (typeof raw !== "string") return null;
+  // The reveal must be the transaction the server named, not one it made up.
+  if (!(await verifyTxid(raw, String(loc.tx_hash)))) return null;
 
-  const payload = extractGlyphPayload(raw);
-  if (!payload) return null; // bare mint — absence of envelope is normal
-
-  const meta = payloadToMetadata(payload);
+  const payload = extractRevealPayload(raw, parsed);
+  // No payload (a bare mint) is normal; it is remembered as "no metadata".
+  const meta = payload ? payloadToMetadata(payload) : { protocols: [] };
   cacheMetadata(refDisplay, meta);
   return meta;
 }
@@ -539,10 +516,8 @@ export interface TokenScanOptions {
  * Discover every Glyph token this wallet owns.
  *
  * Strategy: query the ZEROED-ref NFT and FT scripthash for each USED address,
- * cross-check each returned row against the refs the indexer reports, rebuild
- * the token script locally, and only accept rows whose rebuilt script hashes
- * back to the query. Rows without refs fall back to per-transaction parsing
- * (characterised path — the verified default server always sends refs).
+ * then read each listed output from its own transaction (readTokenOutput): the
+ * ref, script and value are the transaction's, never the server's word.
  */
 export async function scanTokens(
   client: ElectrumClient,
@@ -564,53 +539,28 @@ export async function scanTokens(
       .catch(() => [] as { query: TokenQuery; row: Utxo }[]),
   );
 
+  const rows = rowsPerQuery.flat();
+  if (rows.length > 0) options.onProgress?.(`Checking ${rows.length} token outputs…`);
+  const read = await mapLimit(rows, 4, ({ query, row }) => readTokenOutput(client, query, row));
   const utxos: TokenUtxo[] = [];
-  const refless: { query: TokenQuery; row: Utxo }[] = [];
-
-  for (const { query, row } of rowsPerQuery.flat()) {
-    const refs = row.refs ?? [];
-    const verified = rebuildVerifiedScript(query, refs);
-    if (verified) {
-      utxos.push({
-        txid: row.txid,
-        vout: row.vout,
-        value: row.value,
-        height: row.height,
-        ...verified,
-        kind: query.kind,
-        ownerAddress: query.entry.key.address,
-        ownerWif: query.entry.key.wif,
-        ownerIndex: query.entry.key.index,
-        ownerChange: query.entry.change,
-      });
-    } else if (refs.length === 0) {
-      refless.push({ query, row });
-    }
-    // refs present but unverified → ignore: does not belong to this address.
-  }
-
-  if (refless.length > 0) {
-    options.onProgress?.(`Resolving ${refless.length} token outputs by transaction…`);
-    const resolved = await mapLimit(refless, 4, ({ query, row }) =>
-      resolveViaTransaction(client, query, row),
-    );
-    resolved.forEach((verified, i) => {
-      if (!verified) return;
-      const { query, row } = refless[i];
-      utxos.push({
-        txid: row.txid,
-        vout: row.vout,
-        value: row.value,
-        height: row.height,
-        ...verified,
-        kind: query.kind,
-        ownerAddress: query.entry.key.address,
-        ownerWif: query.entry.key.wif,
-        ownerIndex: query.entry.key.index,
-        ownerChange: query.entry.change,
-      });
+  read.forEach((output, i) => {
+    if (!output) return;
+    const { query, row } = rows[i];
+    utxos.push({
+      txid: row.txid,
+      vout: row.vout,
+      value: output.value,
+      height: row.height,
+      script: output.script,
+      ref: output.ref,
+      refDisplay: output.refDisplay,
+      kind: query.kind,
+      ownerAddress: query.entry.key.address,
+      ownerWif: query.entry.key.wif,
+      ownerIndex: query.entry.key.index,
+      ownerChange: query.entry.change,
     });
-  }
+  });
 
   // Group by ref. The ref is the token's identity — never name or ticker,
   // which are free-form and collide freely.
@@ -657,43 +607,85 @@ export async function scanTokens(
 /* -------------------------------------------------------- sending -------- */
 
 /**
- * Token-free RXD owned by `ownerAddress`, screened for use as fee funding.
- *
- * `transferToken`/`transferFungible` sign ALL inputs with a single WIF, so the
- * funding must belong to the same address that owns the token UTXO — and it
- * must contain no token refs of its own. `selectRxdFunding` inside the SDK
- * re-screens again at build time; this pass makes the boundary explicit and
- * gives the fee estimator the same candidate list the senders will use.
+ * The wallet's token-free RXD, from every address, screened for use as fee
+ * funding. Token transfers sign each input with its own key (see
+ * transferTokenOutputs), so the fee may come from any address. The SDK's
+ * `selectRxdFunding` screens again at build time; this pass makes the boundary
+ * explicit and gives the fee estimator the same candidate list the senders use.
  */
-export function tokenFreeFunding(
-  scan: ScanResult,
-  ownerAddress: string,
-): Utxo[] {
-  const owned = scan.utxos
-    .filter((u) => u.ownerAddress === ownerAddress)
-    .map((u) => ({
-      txid: u.txid,
-      vout: u.vout,
-      value: u.value,
-      script: u.script,
-      height: u.height,
-      refs: u.refs,
-    }));
+export function tokenFreeFunding(scan: ScanResult): Utxo[] {
+  const owned = scan.utxos.map((u) => ({
+    txid: u.txid,
+    vout: u.vout,
+    value: u.value,
+    script: u.script,
+    height: u.height,
+    refs: u.refs,
+  }));
   // A conforming server never surfaces token scripts under the plain P2PKH
   // hash, so `owned` is already token-free — but a server returning them
   // there must never reach the signing step. Screen regardless.
   return filterFundingCandidates(owned);
 }
 
-/** TokenUtxo → the SDK Utxo shape the transfer functions expect. */
-function sdkUtxoOf(u: TokenUtxo): Utxo {
-  return {
-    txid: u.txid,
-    vout: u.vout,
-    value: u.value,
-    script: u.script,
-    height: u.height,
-  };
+/**
+ * Sign and broadcast a token transfer: the token outputs in `spend` go to
+ * `outputs`, the fee comes from token-free RXD anywhere in the wallet, and RXD
+ * change goes to the next change address. Each input is signed with its own
+ * owner's key. The SDK's transferToken/transferFungible sign every input with
+ * one key, which gave an invalid transaction as soon as the token, or the
+ * fee, sat on a second address.
+ */
+async function transferTokenOutputs(
+  params: TokenSendParams,
+  spend: TokenUtxo[],
+  outputs: { script: string; value: bigint }[],
+): Promise<{ txid: string; hex: string }> {
+  const { client, scan, token, network } = params;
+  const feeRate = params.feeRate ?? 10_000n;
+  // Spending an output that carries another ref would burn that token.
+  if (spend.length === 0 || spend.some((u) => u.ref !== token.ref)) {
+    throw new Error("Internal error: token outputs do not match the token being sent");
+  }
+  const funding = tokenFreeFunding(scan);
+  if (funding.length === 0) {
+    throw new Error("No RXD in this wallet to pay the network fee — receive some RXD first");
+  }
+  // The same allowance as the SDK's transfer helpers: 148 bytes per token input.
+  const selection = selectRxdFunding(funding, 0n, feeRate, {
+    baseOutputCount: outputs.length,
+    extraInputBytes: BigInt(148 * spend.length),
+    withChange: true,
+  });
+  const fee = selection.inputs.map((selected) => {
+    const match = scan.utxos.find(
+      (u) => u.txid === selected.txid && u.vout === selected.vout,
+    );
+    if (!match) {
+      throw new Error("Internal error: selected UTXO is not owned by this wallet");
+    }
+    return match;
+  });
+  const inputs = [...spend, ...fee];
+  const built = buildTx({
+    address: scan.nextChange.address,
+    // One key per input, in input order.
+    wif: inputs.map((u) => u.ownerWif),
+    inputs: inputs.map((u) => ({
+      txid: u.txid,
+      vout: u.vout,
+      value: u.value,
+      script: u.script,
+    })),
+    outputs,
+    feeRate,
+    addChange: true,
+    network,
+  });
+  await params.beforeBroadcast?.(built.txid);
+  // A failure is a BroadcastError naming the txid, which may have gone out.
+  await broadcastSigned(client, built.hex, built.txid);
+  return { txid: built.txid, hex: built.hex };
 }
 
 export interface TokenSendParams {
@@ -703,6 +695,8 @@ export interface TokenSendParams {
   to: string;
   feeRate?: bigint;
   network?: NetworkName;
+  /** Told the txid once the transfer is signed, just before it is broadcast. */
+  beforeBroadcast?: (txid: string) => void | Promise<void>;
 }
 
 export interface TokenSendResult {
@@ -715,50 +709,32 @@ export interface TokenSendResult {
 
 /**
  * Send a whole token. For an NFT this moves its single UTXO; for an FT it
- * accumulates the full balance (no change output is emitted — the dust trap
- * cannot occur when the output conserves the input exactly).
+ * spends every UTXO into one output (no change output is emitted — the dust
+ * trap cannot occur when the output conserves the input exactly).
  *
- * Broadcasts internally (SDK `transferToken`/`transferFungible` call
- * `broadcastTx`), so the caller must re-scan afterwards.
+ * Broadcasts internally, so the caller must re-scan afterwards.
  */
 export async function sendWholeToken(
   params: TokenSendParams,
 ): Promise<TokenSendResult> {
-  const { client, scan, token, to, network } = params;
-  const feeRate = params.feeRate ?? 10_000n;
-  const owner = token.utxos[0];
-  if (!owner) throw new Error("Internal error: token has no UTXOs");
-  const funding = tokenFreeFunding(scan, owner.ownerAddress);
-  if (funding.length === 0) {
-    throw new Error(
-      "No token-free RXD at this address to pay the network fee — top up the wallet first",
-    );
-  }
+  const { token, to, network } = params;
+  // The destination script is built without an address-type check, and the
+  // transfer is broadcast here, so a P2SH address would burn the token.
+  const destination = checkAddress(to);
+  if (!destination.ok) throw new Error(destination.error);
+  if (token.utxos.length === 0) throw new Error("Internal error: token has no UTXOs");
   if (token.kind === "nft") {
-    const r = await transferToken({
-      client,
-      address: owner.ownerAddress,
-      wif: owner.ownerWif,
-      tokenUtxo: sdkUtxoOf(owner),
-      toAddress: to,
-      fundingUtxos: funding,
-      feeRate,
-      network,
-    });
-    return { ...r, ref: r.ref ?? token.ref, sent: token.amount };
+    const [utxo] = token.utxos;
+    const r = await transferTokenOutputs(params, [utxo], [
+      { script: nftScript(to, token.ref, network), value: utxo.value },
+    ]);
+    return { ...r, ref: token.ref, sent: token.amount };
   }
-  const r = await transferFungible({
-    client,
-    address: owner.ownerAddress,
-    wif: owner.ownerWif,
-    tokenUtxos: token.utxos.map(sdkUtxoOf),
-    toAddress: to,
-    amount: token.amount,
-    fundingUtxos: funding,
-    feeRate,
-    network,
-  });
-  return { ...r, sent: r.sent };
+  const total = token.utxos.reduce((sum, u) => sum + u.value, 0n);
+  const r = await transferTokenOutputs(params, token.utxos, [
+    { script: ftScript(to, token.ref, network), value: total },
+  ]);
+  return { ...r, ref: token.ref, sent: total };
 }
 
 export interface FtSendParams extends TokenSendParams {
@@ -767,56 +743,53 @@ export interface FtSendParams extends TokenSendParams {
 }
 
 /**
- * Send part of an FT balance. Guard rails around the SDK call:
- *   • positive amount, cannot exceed the held balance;
- *   • amount >= DUST_LIMIT — a Glyph FT output's value IS the amount, so a
- *     sub-dust output is non-standard (the exact-balance trap: sending a small
- *     whole balance must fail loudly, not produce an unminable transaction).
- * The SDK emits FT change whenever the accumulation overshoots, conserving
- * the covenant's sum. Broadcasts internally — re-scan after.
+ * Send part of an FT balance: a positive amount, no more than the balance.
+ * Any amount from 1 unit is standard: Radiant has no dust floor and refuses only
+ * outputs worth 0 or less (Radiant-Core policy.cpp, IsDust). FT change is emitted whenever the accumulation overshoots, conserving the
+ * covenant's sum. Broadcasts internally — re-scan after.
  */
 export async function sendFtAmount(
   params: FtSendParams,
 ): Promise<TokenSendResult> {
-  const { client, scan, token, to, amount, network } = params;
-  const feeRate = params.feeRate ?? 10_000n;
+  const { token, to, amount, network } = params;
+  // Same guard as sendWholeToken: a P2SH destination would burn the token.
+  const destination = checkAddress(to);
+  if (!destination.ok) throw new Error(destination.error);
   if (amount <= 0n) throw new Error("Amount must be greater than zero");
   if (amount > token.amount) {
     throw new Error(`You hold ${token.amount.toString()} of this token`);
   }
-  if (amount < DUST_LIMIT) {
-    throw new Error(
-      `Minimum send is ${DUST_LIMIT.toString()} base units — smaller amounts would be dust and unspendable`,
-    );
+  // Largest outputs first, as the SDK's transferFungible did.
+  const sorted = [...token.utxos].sort((a, b) =>
+    a.value < b.value ? 1 : a.value > b.value ? -1 : 0,
+  );
+  const spend: TokenUtxo[] = [];
+  let sum = 0n;
+  for (const u of sorted) {
+    spend.push(u);
+    sum += u.value;
+    if (sum >= amount) break;
   }
-  const owner = token.utxos[0];
-  if (!owner) throw new Error("Internal error: token has no UTXOs");
-  const funding = tokenFreeFunding(scan, owner.ownerAddress);
-  if (funding.length === 0) {
-    throw new Error(
-      "No token-free RXD at this address to pay the network fee — top up the wallet first",
-    );
+  if (sum < amount) throw new Error(`You hold ${sum.toString()} of this token`);
+  const outputs = [{ script: ftScript(to, token.ref, network), value: amount }];
+  // Change goes back to the largest output's address, which the token scan
+  // already reads.
+  if (sum > amount) {
+    outputs.push({
+      script: ftScript(spend[0].ownerAddress, token.ref, network),
+      value: sum - amount,
+    });
   }
-  const r = await transferFungible({
-    client,
-    address: owner.ownerAddress,
-    wif: owner.ownerWif,
-    tokenUtxos: token.utxos.map(sdkUtxoOf),
-    toAddress: to,
-    amount,
-    fundingUtxos: funding,
-    feeRate,
-    network,
-  });
-  return { ...r, sent: r.sent };
+  const r = await transferTokenOutputs(params, spend, outputs);
+  return { ...r, ref: token.ref, sent: amount };
 }
 
 /**
- * Approximate network fee for a token send, mirroring the SDK's own
- * `selectRxdFunding` opts so the review sheet shows a number close to what the
- * final transaction will pay. Returns null when no estimate is possible
- * (no funding, impossible amount) — the UI treats that as "can't afford" only
- * when the send itself confirms it.
+ * Approximate network fee for a token send, mirroring the `selectRxdFunding`
+ * opts of transferTokenOutputs so the review sheet shows a number close to
+ * what the final transaction will pay. Returns null when no estimate is
+ * possible (no funding, impossible amount) — the UI treats that as "can't
+ * afford" only when the send itself confirms it.
  */
 export function estimateTokenSendFee(
   scan: ScanResult,
@@ -824,13 +797,12 @@ export function estimateTokenSendFee(
   amount: bigint | null,
   feeRate: bigint,
 ): bigint | null {
-  const owner = token.utxos[0];
-  if (!owner) return null;
-  const funding = tokenFreeFunding(scan, owner.ownerAddress);
+  if (token.utxos.length === 0) return null;
+  const funding = tokenFreeFunding(scan);
   if (funding.length === 0) return null;
   try {
     if (token.kind === "nft") {
-      // Mirrors transferToken: 1 token output, one token input (~148 vbytes).
+      // Mirrors sendWholeToken: 1 token output, one token input (~148 vbytes).
       return selectRxdFunding(funding, 0n, feeRate, {
         baseOutputCount: 1,
         extraInputBytes: 148n,
@@ -839,7 +811,7 @@ export function estimateTokenSendFee(
     }
     const amt = amount ?? token.amount;
     if (amt <= 0n || amt > token.amount) return null;
-    // Mirror transferFungible's accumulation: largest UTXOs first.
+    // Mirror sendFtAmount's accumulation: largest UTXOs first.
     const sorted = [...token.utxos].sort((a, b) =>
       a.value < b.value ? 1 : a.value > b.value ? -1 : 0,
     );

@@ -2,6 +2,9 @@
 node_modules/
 dist/
 dist-test/
+dist-test-glyph/
+dist-test-names/
+dist-test-ui/
 dist-release/
 
 # Packaged extension

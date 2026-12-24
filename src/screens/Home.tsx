@@ -1,224 +1,140 @@
 import { useState } from "react";
-import { formatRxd, shortId } from "../lib/money";
+import { formatRxd, HIDDEN_AMOUNT } from "../lib/money";
 import { formatUsdBalance } from "../lib/price";
 import { MAX_TIP_DRIFT } from "../lib/wallet";
-import { describeProofs } from "../lib/spv";
-import { copyText } from "../lib/clipboard";
+import { lineState, lineWords } from "../lib/lineState";
 import ActivityList from "../components/ActivityList";
-import BrandMark from "../components/BrandMark";
+import BeamLine from "../components/BeamLine";
+import Notices from "../components/Notices";
+import ProofSheet from "../components/ProofSheet";
+import { Icon } from "../components/Icon";
+import { hasEnded } from "../lib/ownNames";
 import type { Nav } from "../types";
 
 export default function Home({ nav }: { nav: Nav }) {
-  const { session } = nav;
-  const { scan, secrets, endpoint } = session;
+  const { scan } = nav.session;
+  const [proofOpen, setProofOpen] = useState(false);
 
-  // Which address was just copied, so the row can say so for a moment.
-  const [copiedAddress, setCopiedAddress] = useState<string | null>(null);
+  // A count, never a name: anyone can send a name here, and would choose the text.
+  const paying = nav.ownNames.filter((n) => n.paysYou && !hasEnded(n)).length;
+  const namesLine = paying === 1 ? "1 name pays this wallet" : `${paying} names pay this wallet`;
 
-  // Count every used address, not a display-sized slice: the row is a fact
-  // about the wallet, and capping it at 6 silently under-reported once the
-  // wallet had more derivation indices in play than that.
-  const usedAddressCount = scan.addresses.filter((a) => a.used).length;
+  const line = lineState({ ...nav, maxTipDrift: MAX_TIP_DRIFT });
+  /** Then the words head the first notice instead, which opens the sheet too. */
+  const unverified = line.kind === "off" && line.cause === "unverified";
 
-  // SPV summary. The wording lives in spv.ts so it can be tested: it must not
-  // confuse "nothing confirmed yet" with "not checked" or with a failed proof.
-  const confirmedCount = (nav.history ?? []).filter((e) => e.height > 0).length;
-  const proofsFailed =
-    nav.spvProofs !== null && nav.spvProofs.proven < nav.spvProofs.checked;
-
-  // Compose per-address totals from the UTXO set we already hold.
-  const perAddress = new Map<string, bigint>();
-  for (const u of scan.utxos) {
-    perAddress.set(u.ownerAddress, (perAddress.get(u.ownerAddress) ?? 0n) + u.value);
-  }
-
-  // Copying needs the whole address, not the ellipsised label, and only claims
-  // success when the clipboard write actually succeeded.
-  async function copyAddress(address: string) {
-    if (!(await copyText(address))) return;
-    setCopiedAddress(address);
-    window.setTimeout(() => {
-      setCopiedAddress((current) => (current === address ? null : current));
-    }, 1600);
-  }
+  const hidden = nav.hideBalance;
+  const rxd = (photons: bigint, digits: number) => (hidden ? HIDDEN_AMOUNT : formatRxd(photons, digits));
+  const wholeBalance = hidden ? HIDDEN_AMOUNT : formatRxd(scan.total, 8).split(".")[0];
 
   return (
     <div className="app">
       <div className="topbar">
-        <div className="brand">
-          <BrandMark />
-          <div className="brand-name">
-            Lumen RXD
-            <small>
-              {secrets.network === "mainnet" ? "Mainnet" : "Testnet"} · RXD
-            </small>
-          </div>
-        </div>
-        <button
-          className="icon-btn"
-          aria-label="Settings"
-          onClick={() => nav.go("settings")}
-        >
-          ⚙
-        </button>
+        <h1>
+          Lumen
+          {nav.session.secrets.network === "testnet" && <span className="testnet"> Testnet</span>}
+        </h1>
       </div>
 
       <div className="content">
-        <div className="balance-card">
-          <div className="balance-label">Total balance</div>
-          <div className="balance-amount">
-            {formatRxd(scan.total, 8).split(".")[0]}
-            <span className="unit">RXD</span>
-          </div>
-          {nav.fiatEnabled && nav.price && (
-            <div className="balance-fiat">
-              ≈ {formatUsdBalance(scan.total, nav.price.usd)}
-              {nav.price.stale && (
-                <span className="balance-fiat-note">cached</span>
-              )}
-            </div>
+        <div className={`balance-card ${line.kind}`}>
+          <button type="button" className="balance-toggle" onClick={() => nav.setHideBalance(!hidden)}>
+            <span className="balance-label">
+              Total balance{" "}
+              {hidden ? <Icon name="eye-off" size={16} /> : <Icon name="eye" size={16} label="Tap to hide" />}
+            </span>
+            <span className={wholeBalance.length > 7 ? "balance-amount long" : "balance-amount"}>
+              {wholeBalance}
+              <span className="unit">RXD</span>
+            </span>
+            {hidden ? (
+              <span className="balance-fiat">Hidden. Tap to show.</span>
+            ) : (
+              nav.fiatEnabled &&
+              nav.price && (
+                <span className="balance-fiat">
+                  ≈ {formatUsdBalance(scan.total, nav.price.usd)}
+                  {nav.price.stale && (
+                    <span className="balance-fiat-note">cached</span>
+                  )}
+                </span>
+              )
+            )}
+          </button>
+          {paying > 0 && (
+            <button
+              className="name-line"
+              aria-label={`${namesLine}. Open Receive.`}
+              onClick={() => nav.go("receive")}
+            >
+              {namesLine}
+            </button>
           )}
           <div className="balance-sub">
             {formatRxd(scan.total, 8).includes(".") && (
-              <span>{formatRxd(scan.total, 8)}</span>
+              <span>{rxd(scan.total, 8)}</span>
             )}
             <span>
               <span className="dot" style={{ color: "var(--success)" }} />{" "}
-              {formatRxd(scan.confirmed, 6)} confirmed
+              {rxd(scan.confirmed, 6)} confirmed
             </span>
             {scan.unconfirmed !== 0n && (
-              <span style={{ color: "var(--accent)" }}>
-                {formatRxd(scan.unconfirmed, 6)} pending
+              <span style={{ color: "var(--text-body)" }}>
+                {rxd(scan.unconfirmed, 6)} pending
               </span>
             )}
             {nav.lockedPhotons > 0n && (
-              <span style={{ color: "var(--accent)" }}>
-                {formatRxd(nav.lockedPhotons, 4)} RXD in tokens — not spendable
+              <span style={{ color: "var(--text-body)" }}>
+                {rxd(nav.lockedPhotons, 4)} RXD in tokens — not spendable
                 as fees
               </span>
             )}
           </div>
+          <BeamLine state={line} pulse={nav.pulse} />
         </div>
 
-        <div className="actions trio">
-          <button className="action" onClick={() => nav.go("send")}>
-            <span className="glyph">↑</span>
+        {!unverified && (
+          <button type="button" className={`beam-words ${line.kind}`} onClick={() => setProofOpen(true)}>
+            <Icon name={line.kind === "off" ? "warning" : "shield"} size={16} />
+            {lineWords(line)}
+            <Icon name="next" size={16} />
+          </button>
+        )}
+
+        <Notices nav={nav} onDetails={() => setProofOpen(true)} />
+
+        <div className="actions">
+          <button className="action primary" onClick={() => nav.go("send")}>
+            <Icon name="send" size={20} />
             Send
           </button>
           <button className="action" onClick={() => nav.go("receive")}>
-            <span className="glyph">↓</span>
+            <Icon name="receive" size={20} />
             Receive
           </button>
-          <button className="action" onClick={() => nav.go("tokens")}>
-            <span className="glyph">◈</span>
-            Tokens
-          </button>
         </div>
 
-        {nav.tipDrift !== null && nav.tipDrift > MAX_TIP_DRIFT && (
-          <div className="notice">
-            <strong>Server disagreement.</strong> This server's chain tip is{" "}
-            {nav.tipDrift} blocks away from an independent operator. Confirmation
-            counts shown here may be unreliable — switch servers in Settings
-            before trusting them.
-          </div>
-        )}
+        <div className="section-title plain">Recent</div>
+        <ActivityList
+          entries={nav.history}
+          missing={nav.historyMissing}
+          totalKnown={nav.historyTotal}
+          mode="latest"
+          hideAmounts={hidden}
+        />
+        <button type="button" className="see-all" onClick={() => nav.openTab("activity")}>
+          See all activity
+        </button>
 
-        {scan.tokenUtxoCount > 0 && (
-          <div className="notice">
-            {scan.tokenUtxoCount} of your outputs carry a Glyph token. They are
-            excluded from spending automatically so the token can never be
-            burned as a fee.
-          </div>
-        )}
-
-        {nav.spv && (
-          <div className={proofsFailed ? "error" : "hint"}>
-            {nav.spv.ok
-              ? `Chain verified to block ${nav.spv.tip} — ${describeProofs(
-                  nav.spvProofs,
-                  confirmedCount,
-                )}.`
-              : `Could not verify the chain: ${nav.spv.reason}. Balances are shown as the server reports them, unproven.`}
-          </div>
-        )}
-
-        <div className="card">
-          <div className="row" style={{ paddingTop: 0 }}>
-            <div className="grow">
-              <div className="title">Network</div>
-              <div className="sub">{endpoint.replace("wss://", "")}</div>
-            </div>
-            <button
-              className="btn small"
-              onClick={() => void nav.refresh()}
-              disabled={!!nav.busy}
-            >
-              Refresh
-            </button>
-          </div>
-          <div className="row">
-            <div className="grow">
-              <div className="title">UTXOs</div>
-              <div className="sub">
-                {scan.utxos.length} spendable output
-                {scan.utxos.length === 1 ? "" : "s"}
-              </div>
-            </div>
-            <div className="value">
-              {usedAddressCount} address
-              {usedAddressCount === 1 ? "" : "es"}
-            </div>
-          </div>
-        </div>
-
-        <div className="section-title">Recent activity</div>
-        <ActivityList entries={nav.history} totalKnown={nav.historyTotal} />
-
-        {perAddress.size > 0 && (
-          <>
-            <div className="section-title">Funds by address</div>
-            <div className="card tight">
-              {[...perAddress.entries()].map(([address, value]) => {
-                const copied = copiedAddress === address;
-                return (
-                  <button
-                    key={address}
-                    type="button"
-                    className="row row-button"
-                    onClick={() => void copyAddress(address)}
-                    title={address}
-                    aria-label={
-                      copied
-                        ? `Address ${address} copied`
-                        : `Copy address ${address}`
-                    }
-                  >
-                    <div className="grow">
-                      <div className="sub">{shortId(address, 12, 10)}</div>
-                    </div>
-                    <div className="value">{formatRxd(value, 6)}</div>
-                    <span
-                      className={copied ? "copy-tag copied" : "copy-tag"}
-                      aria-hidden="true"
-                    >
-                      {copied ? "copied ✓" : "copy"}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            <div className="hint">Tap an address to copy the full value.</div>
-          </>
-        )}
-
-        {scan.total === 0n && (
+        {scan.total === 0n && !hidden && (
           <div className="notice">
             This wallet is empty. Tap <strong>Receive</strong> to get your first
             address — funds sent to it will show up here after the next refresh.
           </div>
         )}
       </div>
+
+      {proofOpen && <ProofSheet nav={nav} onClose={() => setProofOpen(false)} />}
     </div>
   );
 }

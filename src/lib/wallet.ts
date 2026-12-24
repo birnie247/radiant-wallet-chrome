@@ -19,22 +19,71 @@
  *    watches, so change is never stranded.
  */
 import {
+  DUST_LIMIT,
   ElectrumClient,
   HDWallet,
   buildTx,
+  estimateFee,
+  filterFundingCandidates,
+  ftScript,
+  nftScript,
   p2pkhScript,
+  radiantjs,
+  scriptHash,
   selectRxdFunding,
+  zeroRefs,
   type DerivedKey,
   type NetworkName,
   type Utxo,
 } from "@radiant-core/sdk";
 import { autoCandidates, crossCheckCandidates, findServer } from "./servers";
-import { LEGACY_COIN_TYPE, RADIANT_COIN_TYPE } from "./vault";
+import { LEGACY_COIN_TYPE, RADIANT_COIN_TYPE, type WalletSecrets } from "./vault";
 
 export const GAP_LIMIT = 20;
-export const HARD_ADDRESS_CAP = 200;
+/**
+ * Safety bound on one chain's scan, against a server that claims history on
+ * every address; far beyond real use. Reaching it is an error, not a cut-off:
+ * a cut-off hands out an address the scan never read, and whatever arrives
+ * there stays invisible.
+ */
+export const HARD_ADDRESS_CAP = 2_000;
 export const MIN_FEE_RATE = 10_000n;
-export const FAST_FEE_RATE = 50_000n;
+/**
+ * The SDK refuses a fee above 20,000 photons/byte (plus a 20% margin) as a
+ * likely units mistake, so no tier may go higher. Radiant's 10,000 floor is
+ * normally enough.
+ */
+export const FAST_FEE_RATE = 20_000n;
+
+/** Fee tiers the send screens offer. */
+export const FEE_TIERS: readonly { label: string; rate: bigint; note: string }[] = [
+  { label: "Standard", rate: MIN_FEE_RATE, note: "~10k photons/byte" },
+  { label: "Fast", rate: FAST_FEE_RATE, note: "~20k photons/byte" },
+];
+
+/** 36 zero bytes — the wildcard ref the indexer keys token scripts under. */
+export const ZERO_REF = "00".repeat(36);
+
+/**
+ * The zeroed-ref scripthash variants for one address, under which ElectrumX
+ * indexes its Glyph token outputs (not under its P2PKH hash). The scan counts
+ * history on these as activity, and subscribing to them makes incoming tokens
+ * appear in real time — see liveUpdates.ts.
+ */
+export function tokenScriptHashesFor(
+  address: string,
+): { kind: "nft" | "ft"; hash: string }[] {
+  return (["nft", "ft"] as const).map((kind) => ({
+    kind,
+    hash: scriptHash(
+      zeroRefs(
+        kind === "nft"
+          ? nftScript(address, ZERO_REF)
+          : ftScript(address, ZERO_REF),
+      ),
+    ),
+  }));
+}
 
 export interface ScannedAddress {
   key: DerivedKey;
@@ -67,6 +116,7 @@ export interface PaymentPlan {
   fee: bigint;
   inputsUsed: number;
   inputValue: bigint;
+  /** The change output's value, 0n for a sweep. */
   change: bigint;
 }
 
@@ -121,8 +171,8 @@ export interface Connection {
   operator: string;
   /**
    * Raw `server.version` reply from the endpoint that answered (ElectrumX sends
-   * `[banner, protocol]`). Carried here so Settings can show *what* responded
-   * without a second round trip - ElectrumX rejects a repeat handshake.
+   * `[banner, protocol]`). Carried here so callers can show *what* responded
+   * without a second round trip — ElectrumX rejects a repeat handshake.
    */
   serverVersion?: unknown;
 }
@@ -217,7 +267,8 @@ export async function connect(
         "connect",
       );
       const version = await withTimeout(
-        client.serverVersion("rxd-chrome-wallet", "1.4"),
+        // 1.4.2 added blockchain.scripthash.unsubscribe.
+        client.serverVersion("rxd-chrome-wallet", ["1.4", "1.4.2"]),
         Math.min(handshakeTimeoutMs, remaining),
         "handshake",
       );
@@ -230,8 +281,10 @@ export async function connect(
         serverVersion: version,
       };
     } catch (err) {
+      // For good: the socket's close has usually scheduled a reconnect already,
+      // and that timer reopens a client closed the plain way.
       try {
-        client.close();
+        closeForGood(client);
       } catch {
         /* ignore */
       }
@@ -240,6 +293,17 @@ export async function connect(
   }
 
   throw new Error(connectFailureMessage(network, errors));
+}
+
+/**
+ * Close a client so it stays closed. The SDK's close() is not final: request()
+ * calls connect(), which clears the closed flag and opens a new socket, so work
+ * still running on the client (a re-scan, say) carries on over a fresh
+ * connection. With connect() failing, that work stops at its next request.
+ */
+export function closeForGood(client: ElectrumClient): void {
+  client.connect = () => Promise.reject(new Error("Connection closed"));
+  client.close();
 }
 
 export interface TipCheck {
@@ -252,6 +316,30 @@ export interface TipCheck {
 export const MAX_TIP_DRIFT = 2;
 
 /**
+ * Connections to cross-check peers, kept between polls: the check runs on every
+ * refresh, and a new TLS connection each minute bought nothing. Closed on lock.
+ */
+const tipPeers = new Map<string, ElectrumClient>();
+/**
+ * Bumped by closeTipPeers. A peer still connecting is not in tipPeers yet, so a
+ * lock cannot close it; the cross-check that opened it sees this change instead.
+ */
+let tipPeersGeneration = 0;
+
+/** Close the cross-check connections. */
+export function closeTipPeers(): void {
+  tipPeersGeneration++;
+  for (const client of tipPeers.values()) {
+    try {
+      closeForGood(client);
+    } catch {
+      /* ignore */
+    }
+  }
+  tipPeers.clear();
+}
+
+/**
  * Ask a *different operator's* server for its chain tip.
  *
  * Security report MEDIUM-2: the app otherwise trusts a single Electrum server
@@ -260,21 +348,40 @@ export const MAX_TIP_DRIFT = 2;
  * verification) but it does detect gross disagreement between independent
  * operators, which is the cheap 80% of the value.
  *
- * Returns null when no independent server is reachable.
+ * Returns null when no independent server is reachable, or when the wallet
+ * locks meanwhile.
  */
 export async function crossCheckTip(
   network: NetworkName,
   primaryEndpoint: string,
   timeoutMs = 5_000,
 ): Promise<TipCheck | null> {
-  // Bounded: at most two peers, each from a DIFFERENT operator, each with a short
-  // timeout. This runs on the refresh path, so a dead peer must never cost the user
-  // more than ~10s - and the second peer must be a second *opinion*, not a second
-  // host belonging to the same administrator (see crossCheckCandidates).
-  for (const entry of crossCheckCandidates(network, primaryEndpoint)) {
-    const client = new ElectrumClient({ endpoint: entry.url, reconnect: false });
+  const generation = tipPeersGeneration;
+  // Bounded: at most two peers, each from a DIFFERENT operator, each with a
+  // short timeout. This runs on the refresh path, so a dead peer must never cost
+  // the user more than ~10s — and the second peer must be a second *opinion*, not
+  // a second host belonging to the same administrator (see crossCheckCandidates).
+  const candidates = crossCheckCandidates(network, primaryEndpoint);
+  // A peer no longer picked (the primary changed) is closed.
+  for (const [url, client] of tipPeers) {
+    if (candidates.some((entry) => entry.url === url)) continue;
+    tipPeers.delete(url);
     try {
-      await withTimeout(client.connect(), timeoutMs, `connect ${entry.url}`);
+      closeForGood(client);
+    } catch {
+      /* ignore */
+    }
+  }
+  for (const entry of candidates) {
+    let client = tipPeers.get(entry.url);
+    try {
+      if (!client) {
+        client = new ElectrumClient({ endpoint: entry.url, reconnect: false });
+        await withTimeout(client.connect(), timeoutMs, `connect ${entry.url}`);
+        // Locked while this connected: closeTipPeers could not see it.
+        if (generation !== tipPeersGeneration) throw new Error("Wallet locked");
+        tipPeers.set(entry.url, client);
+      }
       const tip = await withTimeout(
         client.request<{ height: number }>("blockchain.headers.subscribe"),
         timeoutMs,
@@ -286,12 +393,23 @@ export async function crossCheckTip(
       }
     } catch {
       /* try the next independent operator */
-    } finally {
+    }
+    // Locked meanwhile: close this connection and ask no other. tipPeers
+    // belongs to the next session now, so it is left alone.
+    if (generation !== tipPeersGeneration) {
       try {
-        client.close();
+        if (client) closeForGood(client);
       } catch {
         /* ignore */
       }
+      return null;
+    }
+    // No usable answer: drop this connection, so the next poll opens a new one.
+    tipPeers.delete(entry.url);
+    try {
+      if (client) closeForGood(client);
+    } catch {
+      /* ignore */
     }
   }
   return null;
@@ -311,14 +429,25 @@ async function scanChain(
   let start = 0;
   let lastUsed = -1;
 
-  while (start < HARD_ADDRESS_CAP) {
+  while (true) {
+    if (start >= HARD_ADDRESS_CAP) {
+      throw new Error(
+        `More than ${HARD_ADDRESS_CAP} addresses in use on one chain — this server may be misreporting history`,
+      );
+    }
     const batch = wallet.deriveRange(start, GAP_LIMIT, change);
+    // An address is used when its P2PKH script or one of its token scripts has
+    // history: a token sent to a fresh address is activity too. A failed
+    // request fails the scan rather than read as "no history".
     const histories = await mapLimit(batch, 6, (k) =>
-      client.getHistory(k.address).catch(() => [] as unknown[]),
+      Promise.all([
+        client.getHistory(k.address),
+        ...tokenScriptHashesFor(k.address).map((t) => client.getHistory(t.hash)),
+      ]),
     );
 
     batch.forEach((key, i) => {
-      const used = (histories[i]?.length ?? 0) > 0;
+      const used = histories[i].some((rows) => rows.length > 0);
       out.push({ key, used, change });
       if (used) lastUsed = key.index;
     });
@@ -359,8 +488,9 @@ export async function scanWallet(
   const used = all.filter((a) => a.used);
 
   onProgress?.(`Reading ${used.length} active address(es)…`);
+  // A failed request fails the scan rather than read as "no coins here".
   const unspentPerAddress = await mapLimit(used, 4, (entry) =>
-    client.listUnspent(entry.key.address).catch(() => [] as Utxo[]),
+    client.listUnspent(entry.key.address),
   );
 
   const utxos: OwnedUtxo[] = [];
@@ -385,11 +515,13 @@ export async function scanWallet(
     else unconfirmed += u.value;
   }
 
-  const nextReceive =
-    receive.find((a) => !a.used)?.key ?? wallet.deriveKey(receive.length, 0);
-  const nextChange =
-    changeChain.find((a) => !a.used)?.key ??
-    wallet.deriveKey(changeChain.length, 1);
+  // scanChain stops only once GAP_LIMIT unused addresses follow the last used
+  // one, so both of these are addresses the scan has read.
+  const nextReceive = receive.find((a) => !a.used)?.key;
+  const nextChange = changeChain.find((a) => !a.used)?.key;
+  if (!nextReceive || !nextChange) {
+    throw new Error("Internal error: the scan found no unused address");
+  }
 
   return {
     addresses: all,
@@ -403,18 +535,44 @@ export async function scanWallet(
   };
 }
 
+/** The HD wallet a vault's secrets describe. */
+export function walletFor(
+  secrets: Pick<WalletSecrets, "mnemonic" | "network" | "coinType" | "bip39Passphrase" | "account">,
+  coinType = secrets.coinType ?? RADIANT_COIN_TYPE,
+): HDWallet {
+  return HDWallet.fromMnemonic(secrets.mnemonic, {
+    network: secrets.network,
+    coinType,
+    passphrase: secrets.bip39Passphrase ?? "",
+    account: secrets.account ?? 0,
+  });
+}
+
 /* ------------------------------------------------- derivation detection --- */
 
 /** Addresses per chain probed when guessing a seed's derivation. */
 export const DETECT_ADDRESSES = 20;
+
+/** The whole restore probe's time limit, while the user waits. */
+const DETECT_TIMEOUT_MS = 15_000;
 
 export interface CoinTypeGuess {
   /** Coin type to derive with: 512 (current) or 0 (pre-512 wallets). */
   coinType: number;
   /** History rows seen per candidate coin type, across both chains. */
   hits: Record<number, number>;
-  /** True when no server answered, so nothing was actually compared. */
+  /**
+   * True when the server did not answer every request in time, so the two sets
+   * were not really compared.
+   */
   inconclusive: boolean;
+}
+
+export interface DetectOptions {
+  bip39Passphrase?: string;
+  account?: number;
+  /** The whole probe's time limit. */
+  timeoutMs?: number;
 }
 
 /**
@@ -432,42 +590,57 @@ export interface CoinTypeGuess {
  * remaining funds on `…/1/i`; checking the receive chain alone would call such a
  * seed unused.
  *
- * Never throws: unreachable servers return the default marked `inconclusive`,
- * because a failed probe must not block a restore. Settings can switch it later.
+ * Never throws: a server that does not answer every request in time gives the
+ * default marked `inconclusive`, because a failed probe must not block a
+ * restore. Settings can switch it later.
  */
 export async function detectCoinType(
   client: ElectrumClient,
   mnemonic: string,
   network: NetworkName,
+  options: DetectOptions = {},
 ): Promise<CoinTypeGuess> {
   const candidates = [RADIANT_COIN_TYPE, LEGACY_COIN_TYPE];
-  const hits: Record<number, number> = {};
-  let answered = 0;
+  const hits: Record<number, number> = { [RADIANT_COIN_TYPE]: 0, [LEGACY_COIN_TYPE]: 0 };
+  // One unanswered request is enough: "no activity" would then be a guess.
+  let unanswered = 0;
 
-  for (const coinType of candidates) {
-    let wallet: HDWallet;
-    try {
-      wallet = HDWallet.fromMnemonic(mnemonic, { network, coinType });
-    } catch {
-      hits[coinType] = 0;
-      continue;
-    }
-    const keys = [0, 1].flatMap((change) =>
-      wallet.deriveRange(0, DETECT_ADDRESSES, change),
-    );
-    const rows = await mapLimit(keys, 6, async (key) => {
+  const probe = async () => {
+    for (const coinType of candidates) {
+      let wallet: HDWallet;
       try {
-        const history = await client.getHistory(key.address);
-        answered++;
-        return history.length;
+        wallet = walletFor(
+          { mnemonic, network, bip39Passphrase: options.bip39Passphrase, account: options.account },
+          coinType,
+        );
       } catch {
-        return 0;
+        continue;
       }
-    });
-    hits[coinType] = rows.reduce((sum, n) => sum + n, 0);
-  }
+      const keys = [0, 1].flatMap((change) =>
+        wallet.deriveRange(0, DETECT_ADDRESSES, change),
+      );
+      const rows = await mapLimit(keys, 6, async (key) => {
+        try {
+          return (await client.getHistory(key.address)).length;
+        } catch {
+          unanswered++;
+          return 0;
+        }
+      });
+      hits[coinType] = rows.reduce((sum, n) => sum + n, 0);
+    }
+  };
 
-  const inconclusive = answered === 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finished = await Promise.race([
+    probe().then(() => true),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), options.timeoutMs ?? DETECT_TIMEOUT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+
+  const inconclusive = !finished || unanswered > 0;
   // Only move off the default when the legacy set is strictly busier: both-empty
   // (a fresh phrase) and activity-in-both (impossible in practice) stay on 512.
   const coinType =
@@ -475,12 +648,14 @@ export async function detectCoinType(
       ? LEGACY_COIN_TYPE
       : RADIANT_COIN_TYPE;
 
-  return { coinType, hits, inconclusive };
+  return { coinType, hits: { ...hits }, inconclusive };
 }
 
 export interface DetectSeedOptions {
   network?: NetworkName;
   server?: string;
+  bip39Passphrase?: string;
+  account?: number;
   /**
    * Connection budget. Shorter than a normal connect on purpose: this runs while
    * the user waits on the restore screen, and an unreachable server must fall
@@ -511,7 +686,10 @@ export async function detectSeedDerivation(
     connection = await connect(network, options.server, undefined, {
       budgetMs: options.budgetMs ?? 10_000,
     });
-    return await detectCoinType(connection.client, mnemonic, network);
+    return await detectCoinType(connection.client, mnemonic, network, {
+      bip39Passphrase: options.bip39Passphrase,
+      account: options.account,
+    });
   } catch {
     return {
       coinType: RADIANT_COIN_TYPE,
@@ -520,7 +698,7 @@ export async function detectSeedDerivation(
     };
   } finally {
     try {
-      connection?.client.close();
+      if (connection) closeForGood(connection.client);
     } catch {
       /* ignore */
     }
@@ -532,33 +710,34 @@ export type AddressCheck = { ok: true } | { ok: false; error: string };
 /**
  * Validate a destination address.
  *
- * Radiant is a P2PKH/P2SH chain (no SegWit/bech32). We validate by re-deriving
- * the P2PKH script — an invalid base58 payload or bad checksum throws — and
- * then check the version prefix. Mainnet only: testnet support was removed, so a
+ * Radiant is a P2PKH/P2SH chain (no SegWit/bech32) with Bitcoin's base58
+ * prefixes, and this wallet pays P2PKH only. The address is decoded and its
+ * network and type checked. `p2pkhScript` cannot do this: it ignores the type,
+ * so a `3…` (P2SH) address came back as a P2PKH script on the script hash,
+ * which no key can spend. Mainnet only: testnet support was removed, so a
  * testnet-looking address must be rejected rather than quietly accepted.
  */
 export function checkAddress(address: string): AddressCheck {
   const value = address.trim();
   if (!value) return { ok: false, error: "Enter a destination address" };
 
-  let script: string;
+  let decoded: { network: { name: string }; type: string };
   try {
-    script = p2pkhScript(value);
+    decoded = new radiantjs.Address(value);
   } catch {
     return {
       ok: false,
       error: "Not a valid Radiant address (bad checksum or length)",
     };
   }
-  if (!/^76a914[0-9a-f]{40}88ac$/.test(script)) {
-    return { ok: false, error: "Unsupported address type — P2PKH only" };
-  }
-
-  if (!"13".includes(value[0])) {
+  if (decoded.network.name !== "livenet") {
     return {
       ok: false,
       error: "That looks like a testnet address — this wallet is mainnet only",
     };
+  }
+  if (decoded.type !== "pubkeyhash") {
+    return { ok: false, error: "Unsupported address type — P2PKH only" };
   }
   return { ok: true };
 }
@@ -596,11 +775,17 @@ export function buildPayment({
     refs: u.refs,
   }));
 
+  // Max spends every spendable output with no change. Coin selection always
+  // keeps room for a change output, so it can never reach that amount.
+  const sweep = amount === maxSendable(scan, feeRate);
+
   // Throws InsufficientFundsError / TokenBurnGuardError from the SDK.
-  const selection = selectRxdFunding(funding, amount, feeRate, {
-    baseOutputCount: 1,
-    withChange: true,
-  });
+  const selection = sweep
+    ? { inputs: filterFundingCandidates(funding), change: 0n }
+    : selectRxdFunding(funding, amount, feeRate, {
+        baseOutputCount: 1,
+        withChange: true,
+      });
 
   // Preserve selection order — it defines the signing-key order.
   const chosen = selection.inputs.map((selected) => {
@@ -627,7 +812,7 @@ export function buildPayment({
     })),
     outputs: [{ script: p2pkhScript(to.trim()), value: amount }],
     feeRate,
-    addChange: true,
+    addChange: !sweep,
     network,
   });
 
@@ -643,15 +828,102 @@ export function buildPayment({
     fee,
     inputsUsed: chosen.length,
     inputValue,
-    change: selection.change,
+    // What the transaction pays back, not coin selection's estimate of it.
+    change: outputValue - amount,
   };
 }
 
-/** Broadcast a signed transaction, returning the txid the wallet computed. */
+export interface PaymentOutput {
+  address: string;
+  value: bigint;
+  /** True when the address is one of this wallet's. */
+  own: boolean;
+}
+
+/**
+ * What a signed payment does, read from its bytes: each output's address and
+ * value, and the fee. The review sheet shows this rather than the form the
+ * payment was built from.
+ */
+export function describePayment(
+  plan: PaymentPlan,
+  scan: ScanResult,
+): { outputs: PaymentOutput[]; fee: bigint } {
+  const own = new Set([
+    ...scan.addresses.map((a) => a.key.address),
+    scan.nextReceive.address,
+    scan.nextChange.address,
+  ]);
+  const tx = new radiantjs.Transaction(plan.hex);
+  const outputs: PaymentOutput[] = tx.outputs.map(
+    (o: { script: { toAddress(network: string): unknown }; satoshis: number }) => {
+      const decoded = o.script.toAddress("livenet");
+      const address = decoded ? String(decoded) : "";
+      return { address, value: BigInt(o.satoshis), own: own.has(address) };
+    },
+  );
+  const paid = outputs.reduce((sum, o) => sum + o.value, 0n);
+  return { outputs, fee: plan.inputValue - paid };
+}
+
+/**
+ * The most this wallet can send in one payment at `feeRate`, or 0n: every
+ * spendable output in, one output, no change. The fee is the SDK's per-input
+ * size estimate plus the 20 bytes of margin buildTx adds to its own, so the
+ * real rate never falls below `feeRate`. buildPayment sends exactly this
+ * amount without change.
+ */
+export function maxSendable(scan: ScanResult, feeRate: bigint): bigint {
+  const spendable = filterFundingCandidates(scan.utxos);
+  if (spendable.length === 0) return 0n;
+  const total = spendable.reduce((sum, u) => sum + u.value, 0n);
+  const max = total - estimateFee(spendable.length, 1, feeRate, 20n);
+  return max >= DUST_LIMIT ? max : 0n;
+}
+
+/** A broadcast that failed. The transaction may still have reached the network. */
+export class BroadcastError extends Error {
+  readonly txid: string;
+  constructor(message: string, txid: string) {
+    super(message);
+    this.name = "BroadcastError";
+    this.txid = txid;
+  }
+}
+
+/**
+ * Broadcast a signed transaction and return its txid. The server must answer
+ * with the txid the wallet computed. The node's "transaction already in block
+ * chain" means it is out; the SDK looks for that text without its spaces, so
+ * never matches it. Any other failure is a BroadcastError.
+ */
+export async function broadcastSigned(
+  client: ElectrumClient,
+  hex: string,
+  txid: string,
+): Promise<string> {
+  let reply: unknown;
+  try {
+    reply = await client.broadcastTx(hex);
+  } catch (e) {
+    const message = (e as Error)?.message || String(e);
+    if (/transaction already in block ?chain/i.test(message)) return txid;
+    throw new BroadcastError(message, txid);
+  }
+  // "" is the SDK's own already-in-chain answer.
+  if (reply !== "" && String(reply).toLowerCase() !== txid) {
+    throw new BroadcastError(
+      `The server answered with transaction ${String(reply)}, not ${txid}`,
+      txid,
+    );
+  }
+  return txid;
+}
+
+/** Broadcast a payment, returning the txid the wallet computed. */
 export async function broadcast(
   client: ElectrumClient,
   plan: PaymentPlan,
 ): Promise<string> {
-  await client.broadcastTx(plan.hex);
-  return plan.txid;
+  return broadcastSigned(client, plan.hex, plan.txid);
 }

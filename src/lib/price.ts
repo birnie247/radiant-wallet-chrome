@@ -16,6 +16,8 @@ import { getItem, setItem } from "./storage";
 
 const CACHE_KEY = "rxd.price.usd";
 const CACHE_TTL_MS = 2 * 60_000;
+/** A cached price older than this is not shown at all, even marked stale. */
+const STALE_MAX_MS = 24 * 60 * 60_000;
 const REQUEST_TIMEOUT_MS = 8_000;
 
 /**
@@ -126,8 +128,10 @@ export async function fetchRxdUsd(options: {
     }
   }
 
-  // Everything failed: a stale number is better than none, clearly marked.
-  if (cached) return { usd: cached.usd, source: cached.source, stale: true };
+  // Everything failed: a recent stale number is better than none, clearly marked.
+  if (cached && now - cached.at < STALE_MAX_MS) {
+    return { usd: cached.usd, source: cached.source, stale: true };
+  }
   return null;
 }
 

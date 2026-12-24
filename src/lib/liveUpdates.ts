@@ -24,6 +24,7 @@
  * A single address failing to subscribe never breaks the others: a server may
  * cap subscriptions, and the rest still work.
  */
+import { addressToScriptHash, type ElectrumClient } from "@radiant-core/sdk";
 import type { ScannedAddress } from "./wallet";
 import { tokenScriptHashesFor } from "./glyphs";
 
@@ -59,6 +60,42 @@ export interface WatchHandle {
   failed: string[];
   /** Stop receiving updates. Safe to call more than once. */
   dispose: () => Promise<void>;
+}
+
+/**
+ * Subscriptions on an SDK client, one per script hash. ElectrumClient.subscribe
+ * keeps one handler per method name, so each subscription replaced the last and
+ * only the newest address ever notified, and its unsubscribe dropped that one
+ * handler for every address. This installs one handler for the method and
+ * dispatches by script hash.
+ */
+export function perScripthash(client: ElectrumClient): AddressWatcher {
+  const handlers = new Map<string, (status: string | null) => void>();
+  // The SDK keeps notification handlers in a private map, keyed by method; it
+  // offers no other way to hear more than one script hash.
+  const internal = client as unknown as {
+    subscriptions: Map<string, (params: unknown[]) => void>;
+  };
+  internal.subscriptions.set("blockchain.scripthash.subscribe", (params) => {
+    const status = params[1];
+    handlers.get(String(params[0]))?.(typeof status === "string" ? status : null);
+  });
+  const hashOf = (addressOrScriptHash: string) =>
+    /^[0-9a-fA-F]{64}$/.test(addressOrScriptHash)
+      ? addressOrScriptHash.toLowerCase()
+      : addressToScriptHash(addressOrScriptHash);
+  return {
+    async subscribe(addressOrScriptHash, onUpdate) {
+      const hash = hashOf(addressOrScriptHash);
+      handlers.set(hash, onUpdate);
+      return client.request<string | null>("blockchain.scripthash.subscribe", hash);
+    },
+    async unsubscribe(addressOrScriptHash) {
+      const hash = hashOf(addressOrScriptHash);
+      handlers.delete(hash);
+      return client.request("blockchain.scripthash.unsubscribe", hash);
+    },
+  };
 }
 
 export const DEFAULT_LOOKAHEAD = 3;
@@ -97,15 +134,15 @@ export async function watchWalletAddresses(
   const targets = watchTargets(addresses, lookahead);
   // Tokens are indexed under the zeroed-ref scripthash of each address's
   // NFT/FT scripts — NOT its plain P2PKH hash — so they need their own
-  // subscriptions for incoming tokens to appear live (see glyphs.ts).
+  // subscriptions for incoming tokens to appear live (see glyphs.ts). The
+  // lookahead addresses too: a token is as likely as a payment to arrive at
+  // the next fresh address.
   const tokenTargets = includeTokens
     ? [
         ...new Set(
-          addresses
-            .filter((a) => a.used)
-            .flatMap((a) =>
-              tokenScriptHashesFor(a.key.address).map((t) => t.hash),
-            ),
+          targets.flatMap((address) =>
+            tokenScriptHashesFor(address).map((t) => t.hash),
+          ),
         ),
       ]
     : [];

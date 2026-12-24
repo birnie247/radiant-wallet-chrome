@@ -25,6 +25,7 @@ interface StorageArea {
   get(keys: null | string): Promise<Record<string, unknown>>;
   set(items: Record<string, unknown>): Promise<void>;
   remove(key: string): Promise<void>;
+  clear(): Promise<void>;
 }
 
 const mirror = new Map<string, string>();
@@ -40,6 +41,7 @@ function detectArea(): StorageArea | null {
     get: (keys) => api.get(keys) as Promise<Record<string, unknown>>,
     set: (items) => api.set(items) as Promise<void>,
     remove: (key) => api.remove(key) as Promise<void>,
+    clear: () => api.clear() as Promise<void>,
   };
 }
 
@@ -92,6 +94,28 @@ export function removeItem(key: string): void {
   void area?.remove(key).catch((err: unknown) => {
     console.error(`could not remove ${key}`, err);
   });
+}
+
+/**
+ * Like `setItem`, but resolves only once chrome.storage has taken the write, and
+ * rejects when it could not. For the few values that must not be lost if the
+ * popup closes the next moment (see paymentRecordStore.ts).
+ */
+export async function setItemDurably(key: string, value: string): Promise<void> {
+  mirror.set(key, value);
+  await area?.set({ [key]: value });
+}
+
+/** Like `removeItem`, resolving once chrome.storage has removed the key. */
+export async function removeItemDurably(key: string): Promise<void> {
+  mirror.delete(key);
+  await area?.remove(key);
+}
+
+/** Remove everything this extension stored. Used when the wallet is deleted. */
+export async function clearAll(): Promise<void> {
+  mirror.clear();
+  await area?.clear();
 }
 
 /**

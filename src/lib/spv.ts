@@ -25,6 +25,8 @@
  */
 import jsSha512 from "js-sha512";
 import type { ElectrumClient } from "@radiant-core/sdk";
+import type { HistoryEntry } from "./history";
+import { MAX_TIP_DRIFT } from "./wallet";
 
 /** Genesis block hash, as reported by the server's `server.features`. */
 export const GENESIS_HASH =
@@ -34,16 +36,18 @@ export const GENESIS_HASH =
  * A block this build trusts without proof.
  *
  * Pinning gives the chain a root: a server cannot substitute a different history at
- * or below this height. Keep it recent and refresh it with each release — the chain
- * moves ~288 blocks a day, and the older this gets the more the difficulty tolerance
+ * or below this height. Keep it recent and refresh it with each release
+ * (`npm run checkpoint`) — the chain moves ~288 blocks a day, and the older this
+ * gets the more headers every check walks and the more the difficulty tolerance
  * below has to absorb.
  *
- * Kept in step with the Android build (same height and hash) so both clients agree.
- * Refreshed for 1.0.0: height 479316, ~150 blocks behind the tip when taken.
+ * Refreshed 2026-12-20: height 491896, 200 blocks behind the tip, the same header
+ * from rxdexplorer.com and radiantcore.org. `time` is the header's timestamp.
  */
 export const CHECKPOINT = {
-  height: 479_316,
-  hash: "00000000000000bef105a7576bea622d81a054b8e40d146db6a315fafdc8a0aa",
+  height: 491_896,
+  hash: "000000000000006b5e7556860e5362b59ff8239317c8cfed9c5d11eda5bf5bc4",
+  time: 1797726889,
 } as const;
 
 /**
@@ -65,6 +69,9 @@ const MAX_TARGET_FACTOR = 2n;
 
 /** ElectrumX caps `blockchain.block.headers` at 2016 headers per request. */
 const HEADER_BATCH = 2016;
+
+/** Mainnet's proof-of-work limit (Radiant-Core chainparams.cpp, `powLimit`). */
+const POW_LIMIT = (1n << 224n) - 1n;
 
 /* ------------------------------------------------------------------ bytes ---- */
 
@@ -143,14 +150,20 @@ const HEADER_BYTES = 80;
 /**
  * Expand the compact `bits` field into a 256-bit target.
  *
- * Same encoding Bitcoin uses: a one-byte exponent and a 23-bit mantissa.
+ * Same encoding Bitcoin uses: a one-byte exponent and a 23-bit mantissa. A
+ * negative target, or one easier than the chain's proof-of-work limit, is no
+ * valid target: 0n, which no header meets.
  */
 export function targetFromBits(bits: number): bigint {
+  if (bits & 0x00800000) return 0n; // the sign bit
   const exponent = bits >>> 24;
   const mantissa = BigInt(bits & 0x007fffff);
   if (mantissa === 0n) return 0n;
-  if (exponent < 3) return mantissa >> (8n * BigInt(3 - exponent));
-  return mantissa * 2n ** (8n * BigInt(exponent - 3));
+  const target =
+    exponent < 3
+      ? mantissa >> (8n * BigInt(3 - exponent))
+      : mantissa * 2n ** (8n * BigInt(exponent - 3));
+  return target > POW_LIMIT ? 0n : target;
 }
 
 /**
@@ -181,34 +194,6 @@ export function parseHeader(hex: string, height: number): Header {
   };
 }
 
-/** Fetch a contiguous run of headers, batched to the protocol limit. */
-export async function fetchHeaders(
-  client: ElectrumClient,
-  fromHeight: number,
-  toHeight: number,
-): Promise<Header[]> {
-  const out: Header[] = [];
-  let height = fromHeight;
-  while (height <= toHeight) {
-    const count = Math.min(HEADER_BATCH, toHeight - height + 1);
-    const res = await client.request<{ count: number; hex: string }>(
-      "blockchain.block.headers",
-      height,
-      count,
-    );
-    const hex = res?.hex ?? "";
-    const returned = Math.floor(hex.length / (HEADER_BYTES * 2));
-    if (returned === 0) break;
-    for (let i = 0; i < returned; i++) {
-      const slice = hex.slice(i * HEADER_BYTES * 2, (i + 1) * HEADER_BYTES * 2);
-      out.push(parseHeader(slice, height + i));
-    }
-    height += returned;
-    if (returned < count) break;
-  }
-  return out;
-}
-
 /* -------------------------------------------------------------- chain sync --- */
 
 export interface ChainResult {
@@ -225,21 +210,46 @@ export interface ChainResult {
 }
 
 /**
+ * The highest tip the chain can have reached by `now`: 5-minute blocks coming
+ * half again as fast, plus a day. A server claiming more is not believed, before
+ * a header is downloaded.
+ */
+function plausibleTip(now: number): number {
+  const elapsed = Math.max(0, now / 1000 - CHECKPOINT.time);
+  return CHECKPOINT.height + Math.ceil((elapsed / 300) * 1.5) + 288;
+}
+
+/**
+ * The chain the last check verified, so the next one fetches only the headers
+ * after its tip. It was proved from the checkpoint, so a server whose chain
+ * still holds that tip extends it.
+ */
+let verified: {
+  tip: number;
+  hash: string;
+  ceiling: bigint;
+  merkleRoots: Map<number, string>;
+} | null = null;
+
+/**
  * Walk from the pinned checkpoint to the server's tip and verify the chain.
  *
  * Each header must (a) meet its own target, (b) name the previous header as its
  * parent, and (c) not lower difficulty beyond `MAX_TARGET_FACTOR` relative to the
  * checkpoint. The checkpoint's hash is recomputed first: if the server disagrees
  * about a block this build pins, nothing else it says is worth checking.
+ *
+ * Headers are checked batch by batch as they arrive, so a bad one ends the sync
+ * before the rest is downloaded; the claimed tip is capped by the time since the
+ * checkpoint; and a later check starts from the tip this one verified.
  */
-export async function syncChain(client: ElectrumClient): Promise<ChainResult> {
-  const merkleRoots = new Map<number, string>();
+export async function syncChain(client: ElectrumClient, now = Date.now()): Promise<ChainResult> {
   const fail = (
     reason: string,
     tip: number = CHECKPOINT.height,
     tipHash = "",
     checked = 0,
-  ): ChainResult => ({ ok: false, tip, tipHash, checked, reason, merkleRoots });
+  ): ChainResult => ({ ok: false, tip, tipHash, checked, reason, merkleRoots: new Map() });
 
   const tipRes = await client.request<{ height: number }>(
     "blockchain.headers.subscribe",
@@ -254,71 +264,100 @@ export async function syncChain(client: ElectrumClient): Promise<ChainResult> {
       serverTip,
     );
   }
-
-  const checkpointHex = await client.request<string>(
-    "blockchain.block.header",
-    CHECKPOINT.height,
-  );
-  if (typeof checkpointHex !== "string") {
-    return fail("the server would not return the pinned checkpoint header");
-  }
-  const checkpoint = parseHeader(checkpointHex, CHECKPOINT.height);
-  if (checkpoint.hash !== CHECKPOINT.hash) {
+  if (serverTip > plausibleTip(now)) {
     return fail(
-      `checkpoint header hashes to ${checkpoint.hash}, this build pins ${CHECKPOINT.hash}`,
+      `the server claims block ${serverTip}, more than the time since this build's checkpoint allows`,
     );
   }
-  if (!checkpoint.meetsTarget) {
-    return fail("the checkpoint header does not meet its own target");
-  }
-  merkleRoots.set(CHECKPOINT.height, checkpoint.merkleRoot);
 
-  if (serverTip === CHECKPOINT.height) {
-    return {
-      ok: true,
-      tip: serverTip,
-      tipHash: checkpoint.hash,
-      checked: 0,
-      reason: "",
-      merkleRoots,
-    };
+  // From the tip the last check verified, if this server's chain still has it.
+  let from = verified && serverTip >= verified.tip ? verified : null;
+  if (from) {
+    const tipHex = await client
+      .request<string>("blockchain.block.header", from.tip)
+      .catch(() => null);
+    if (typeof tipHex !== "string" || parseHeader(tipHex, from.tip).hash !== from.hash) {
+      from = null;
+    }
   }
 
-  const ceiling = targetFromBits(checkpoint.bits) * MAX_TARGET_FACTOR;
-  const headers = await fetchHeaders(client, CHECKPOINT.height + 1, serverTip);
-  let prev = checkpoint;
-  let checked = 0;
-
-  for (const header of headers) {
-    if (header.prev !== prev.hash) {
+  const merkleRoots = new Map(from?.merkleRoots ?? []);
+  let prev: { height: number; hash: string };
+  let ceiling: bigint;
+  if (from) {
+    prev = { height: from.tip, hash: from.hash };
+    ceiling = from.ceiling;
+  } else {
+    const checkpointHex = await client.request<string>(
+      "blockchain.block.header",
+      CHECKPOINT.height,
+    );
+    if (typeof checkpointHex !== "string") {
+      return fail("the server would not return the pinned checkpoint header");
+    }
+    const checkpoint = parseHeader(checkpointHex, CHECKPOINT.height);
+    if (checkpoint.hash !== CHECKPOINT.hash) {
       return fail(
-        `header ${header.height} does not build on ${header.height - 1} — reorg or forged chain`,
-        prev.height,
-        prev.hash,
-        checked,
+        `checkpoint header hashes to ${checkpoint.hash}, this build pins ${CHECKPOINT.hash}`,
       );
     }
-    if (!header.meetsTarget) {
-      return fail(
-        `header ${header.height} does not meet its own proof-of-work target`,
-        prev.height,
-        prev.hash,
-        checked,
-      );
+    if (!checkpoint.meetsTarget) {
+      return fail("the checkpoint header does not meet its own target");
     }
-    if (targetFromBits(header.bits) > ceiling) {
-      return fail(
-        `header ${header.height} lowers difficulty beyond this build's tolerance`,
-        prev.height,
-        prev.hash,
-        checked,
-      );
-    }
-    merkleRoots.set(header.height, header.merkleRoot);
-    prev = header;
-    checked++;
+    merkleRoots.set(CHECKPOINT.height, checkpoint.merkleRoot);
+    prev = checkpoint;
+    ceiling = targetFromBits(checkpoint.bits) * MAX_TARGET_FACTOR;
   }
 
+  let height = prev.height + 1;
+  while (height <= serverTip) {
+    const count = Math.min(HEADER_BATCH, serverTip - height + 1);
+    const res = await client.request<{ count: number; hex: string }>(
+      "blockchain.block.headers",
+      height,
+      count,
+    );
+    const hex = res?.hex ?? "";
+    const returned = Math.min(count, Math.floor(hex.length / (HEADER_BYTES * 2)));
+    if (returned === 0) break;
+    for (let i = 0; i < returned; i++) {
+      const header = parseHeader(
+        hex.slice(i * HEADER_BYTES * 2, (i + 1) * HEADER_BYTES * 2),
+        height + i,
+      );
+      const checked = prev.height - CHECKPOINT.height;
+      if (header.prev !== prev.hash) {
+        return fail(
+          `header ${header.height} does not build on ${header.height - 1} — reorg or forged chain`,
+          prev.height,
+          prev.hash,
+          checked,
+        );
+      }
+      if (!header.meetsTarget) {
+        return fail(
+          `header ${header.height} does not meet its own proof-of-work target`,
+          prev.height,
+          prev.hash,
+          checked,
+        );
+      }
+      if (targetFromBits(header.bits) > ceiling) {
+        return fail(
+          `header ${header.height} lowers difficulty beyond this build's tolerance`,
+          prev.height,
+          prev.hash,
+          checked,
+        );
+      }
+      merkleRoots.set(header.height, header.merkleRoot);
+      prev = header;
+    }
+    height += returned;
+    if (returned < count) break;
+  }
+
+  const checked = prev.height - CHECKPOINT.height;
   if (prev.height !== serverTip) {
     return fail(
       `only ${checked} of ${serverTip - CHECKPOINT.height} headers were returned`,
@@ -328,6 +367,7 @@ export async function syncChain(client: ElectrumClient): Promise<ChainResult> {
     );
   }
 
+  verified = { tip: prev.height, hash: prev.hash, ceiling, merkleRoots };
   return {
     ok: true,
     tip: prev.height,
@@ -337,8 +377,6 @@ export async function syncChain(client: ElectrumClient): Promise<ChainResult> {
     merkleRoots,
   };
 }
-
-
 
 /* ---------------------------------------------------------- merkle proofs ---- */
 
@@ -433,6 +471,73 @@ export async function verifyTransaction(
   return { verified: true, reason: "", height };
 }
 
+/** How many confirmed rows a refresh proves; each proof is a round trip. */
+const PROOFS_PER_REFRESH = 8;
+
+/**
+ * The history rows to prove on a refresh, newest first. Rows below the
+ * checkpoint are left out: their headers are not part of the checked chain, so
+ * trying counted them as failed proofs and an honest server showed the red
+ * warning. So are rows that are not bound: a proof covers the txid, and their
+ * amounts come from bodies that did not all hash to their txids.
+ */
+export function proofCandidates(entries: HistoryEntry[]): HistoryEntry[] {
+  return entries
+    .filter((entry) => entry.height >= CHECKPOINT.height && entry.bound)
+    .slice(0, PROOFS_PER_REFRESH);
+}
+
+/**
+ * Tie a checked chain to an independent operator's tip. Without it the server
+ * decides how far the check goes: it can end the checked chain one forged
+ * header past the checkpoint, or report the checkpoint itself as the tip and
+ * pass with nothing checked.
+ */
+export function anchorChain(chain: ChainResult, independentTip: number | null): ChainResult {
+  if (!chain.ok) return chain;
+  if (independentTip === null) {
+    return { ...chain, ok: false, reason: "no independent server could confirm the chain tip" };
+  }
+  if (Math.abs(chain.tip - independentTip) > MAX_TIP_DRIFT) {
+    return {
+      ...chain,
+      ok: false,
+      reason: `the checked chain ends at block ${chain.tip}, but an independent server is at ${independentTip}`,
+    };
+  }
+  return chain;
+}
+
+/** What a passing chain check established, kept across history reloads. */
+export interface SpvSnapshot {
+  /** Tip of the checked, independently anchored chain. */
+  tip: number;
+  /** Proof results by txid. */
+  proofs: Map<string, TxProof>;
+}
+
+/**
+ * Apply a passing chain check to history rows. Confirmations count from the
+ * checked chain's tip rather than the server's separate answer, and proofs stay
+ * on their rows through reloads, which happen every minute while proofs run
+ * every five. A proof made at another height, or for a row that is not bound,
+ * does not count, and without a passing check no row shows a proof.
+ */
+export function applySpv(entries: HistoryEntry[], snapshot: SpvSnapshot | null): HistoryEntry[] {
+  return entries.map((entry) => {
+    const unproven = { ...entry, verified: undefined, verifyNote: undefined };
+    if (!snapshot) return unproven;
+    const confirmations =
+      entry.height > 0 && entry.height <= snapshot.tip
+        ? snapshot.tip - entry.height + 1
+        : entry.confirmations;
+    const proof = snapshot.proofs.get(entry.txid);
+    return proof && proof.height === entry.height && entry.bound
+      ? { ...entry, confirmations, verified: proof.verified, verifyNote: proof.reason || undefined }
+      : { ...unproven, confirmations };
+  });
+}
+
 /** True when `txid` really is the double-SHA-256 of this raw transaction. */
 export async function verifyTxid(rawTxHex: string, txid: string): Promise<boolean> {
   const computed = toHex(reversed(await sha256d(toBytes(rawTxHex))));
@@ -443,8 +548,8 @@ export async function verifyTxid(rawTxHex: string, txid: string): Promise<boolea
  * One-line summary of how many transactions were proven.
  *
  * Lives here, next to the verification it describes, so it can be tested: the
- * wording has to distinguish "nothing to prove yet" from "not checked" from "a
- * proof failed", and getting that wrong would either overstate or alarm.
+ * wording has to distinguish "nothing to prove yet" from "not checked" from "a proof
+ * failed", and getting that wrong would either overstate or alarm.
  *
  * `checked` is what SPV actually attempted (bounded work), `confirmedCount` is how
  * many confirmed rows the wallet is showing.

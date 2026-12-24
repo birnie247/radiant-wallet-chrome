@@ -1,20 +1,10 @@
 import { useState } from "react";
-import { formatRxd, shortId } from "../lib/money";
+import { formatRxd, formatTokenUnits, shortId } from "../lib/money";
 import { copyText } from "../lib/clipboard";
 import TokenIcon from "../components/TokenIcon";
+import { Icon } from "../components/Icon";
 import type { Nav } from "../types";
-import type { TokenBalance } from "../lib/glyphs";
-
-/** Glyph protocol ids seen in the wild (payload `p` array). */
-const PROTOCOL_LABELS: Record<number, string> = {
-  1: "Fungible",
-  2: "Unique",
-  4: "WAVE name",
-  5: "Mutable",
-  6: "Credential",
-  7: "Creator",
-  8: "Tradeable",
-};
+import { protocolLabel, type TokenBalance } from "../lib/glyphs";
 
 export default function TokenDetail({
   nav,
@@ -42,8 +32,8 @@ export default function TokenDetail({
   return (
     <div className="app">
       <div className="topbar">
-        <button className="icon-btn" onClick={() => nav.go("tokens")}>
-          ←
+        <button className="icon-btn" aria-label="Back" onClick={nav.back}>
+          <Icon name="back" />
         </button>
         <h1>Token</h1>
       </div>
@@ -61,14 +51,14 @@ export default function TokenDetail({
                 .filter((id) => id !== (token.kind === "nft" ? 2 : 1))
                 .map((id) => (
                   <span key={id} className="pill">
-                    {PROTOCOL_LABELS[id] ?? `p:${id}`}
+                    {protocolLabel(id)}
                   </span>
                 ))}
             </div>
             {token.kind === "ft" && (
               <div className="token-amount">
                 <span className="balance-label">Amount</span>
-                <div>{formatRxd(token.amount, 8)}</div>
+                <div>{formatTokenUnits(token.amount)}</div>
               </div>
             )}
           </div>
@@ -81,7 +71,7 @@ export default function TokenDetail({
               <div className="sub">{shortId(token.refDisplay, 24, 12)}</div>
             </div>
             <button className="btn small" onClick={() => void copyRef()}>
-              {copied ? "copied ✓" : "copy"}
+              {copied ? <>copied <Icon name="check" size={16} /></> : "copy"}
             </button>
           </div>
           <div className="row">
@@ -91,7 +81,7 @@ export default function TokenDetail({
                 {token.utxos.length} output{token.utxos.length === 1 ? "" : "s"}
               </div>
             </div>
-            <div className="value">{formatRxd(token.lockedPhotons, 8)} RXD</div>
+            <div className="value money">{formatRxd(token.lockedPhotons, 8)} RXD</div>
           </div>
           {attrs.length > 0 && (
             <div className="row">
@@ -129,7 +119,7 @@ export default function TokenDetail({
                   {(u.height ?? 0) > 0 ? `${u.height} conf` : "pending"}
                 </div>
               </div>
-              <div className="value">{formatRxd(u.value, 8)}</div>
+              <div className="value money">{formatRxd(u.value, 8)} RXD</div>
             </div>
           ))}
           <div className="hint">
@@ -139,7 +129,7 @@ export default function TokenDetail({
         </div>
 
         <button className="btn primary" onClick={() => nav.openTokenSend(token)}>
-          Send {token.kind === "nft" ? "token" : formatRxd(token.amount, 0)}
+          Send {token.kind === "nft" ? "token" : formatTokenUnits(token.amount)}
         </button>
       </div>
     </div>
