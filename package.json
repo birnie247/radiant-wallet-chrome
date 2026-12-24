@@ -1,6 +1,6 @@
 {
   "name": "rxd-wallet-extension",
-  "version": "1.4.0",
+  "version": "2.0.1",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -17,7 +17,9 @@
     "check:ui": "vite build -c vite.ui-check.config.ts && node dist-test-ui/ui-check.js",
     "check:csp": "node scripts/check-csp.mjs",
     "check:extension": "node scripts/check-extension.mjs",
-    "check": "npm run typecheck && npm run check:browser && npm run check:names && npm run check:glyphs && npm run check:ui && npm run build && npm run check:csp && npm run check:extension",
+    "check:flows": "node scripts/flow-check.mjs",
+    "check:upgrade": "node scripts/check-upgrade.mjs",
+    "check": "npm run typecheck && npm run check:browser && npm run check:names && npm run check:glyphs && npm run check:ui && npm run build && npm run check:csp && npm run check:extension && npm run check:flows",
     "publish:release": "node scripts/publish-release.mjs"
   },
   "dependencies": {
