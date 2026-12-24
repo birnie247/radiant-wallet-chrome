@@ -207,12 +207,13 @@ function check(name, ok, detail = "") {
   console.log(`  ${ok ? "OK  " : "FAIL"} ${name}${detail ? `  ${detail}` : ""}`);
 }
 
-// 1. Did the app mount? boot-guard.ts renders .boot-error when it did not.
+// 1. Did the app mount? public/startup.js writes its report into #root when it
+//    did not.
 const mounted = await evaluate(`!!document.querySelector('#root .app')`).catch(
   () => false,
 );
 const bootError = await evaluate(
-  `(document.querySelector('.boot-error') || {}).textContent || ''`,
+  `/failed to start/i.test(document.body.innerText) ? document.body.innerText : ''`,
 ).catch(() => "");
 check("popup mounted under MV3 CSP", mounted === true, String(bootError).slice(0, 300));
 
@@ -281,11 +282,11 @@ check(
   `${layout?.bodyWidth}x${layout?.bodyHeight}`,
 );
 
-// 3b. The theme script (public/theme.js) is an external classic script in the
-//     head: it must run under the policy and set the theme before the app does.
+// 3b. public/startup.js is an external classic script in the head: it must run
+//     under the policy and set the theme before the app does.
 await evaluate(`localStorage.setItem('rxd.display.theme', 'light')`);
 await send("Page.addScriptToEvaluateOnNewDocument", {
-  // What theme.js left on <html>, read when parsing ends: before the app's
+  // What startup.js left on <html>, read when parsing ends: before the app's
   // module scripts run, which put the stored setting there themselves.
   source:
     "document.addEventListener('readystatechange', () => { if (document.readyState === 'interactive') window.__themeAtParse = document.documentElement.getAttribute('data-theme'); });",
@@ -295,9 +296,18 @@ await sleep(1500);
 const themeAtParse = await evaluate(`window.__themeAtParse`).catch(() => undefined);
 check("theme script runs under the policy", themeAtParse === "light", String(themeAtParse));
 
+// 3c. The start-up report is for a start that failed. Once the app is up, an
+//     error must not replace the wallet with it.
+await evaluate(`setTimeout(() => Promise.reject(new Error('late failure')), 0); true`);
+await sleep(400);
+const afterLate = await evaluate(
+  `({ app: !!document.querySelector('#root .app'), report: /failed to start/i.test(document.body.innerText) })`,
+);
+check("a later unhandled error leaves the app on screen", afterLate?.app === true && afterLate?.report === false, JSON.stringify(afterLate));
+
 // 4. Nothing that looks like a CSP refusal. The browser's automatic
 //    /favicon.ico request 404s against any static server; it is not an app fault.
-const appProblems = problems.filter((p) => !/favicon\.ico/.test(p));
+const appProblems = problems.filter((p) => !/favicon\.ico|late failure/.test(p));
 const ignored = problems.filter((p) => /favicon\.ico/.test(p));
 if (ignored.length > 0) {
   console.log(`       (ignored ${ignored.length} browser favicon request)`);

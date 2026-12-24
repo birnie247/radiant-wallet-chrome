@@ -40,16 +40,15 @@ export function buildWatchList(
   // about which addresses count as "ours".
   const watched = watchTargets(addresses, lookahead);
   // Incoming Glyph tokens are indexed under the ZEROED-ref NFT/FT scripthashes
-  // of the used addresses, not their plain P2PKH hashes (see glyphs.ts). The
-  // foreground subscribes to those too (liveUpdates includeTokens), so the
-  // background watcher must watch them as well or a token arriving while the
-  // popup is closed would never light the badge. These hashes are public chain
-  // data, exactly like the address hashes — no key crosses the boundary.
+  // of an address, not its plain P2PKH hash (see glyphs.ts). The foreground
+  // subscribes to those too, for every watched address (liveUpdates
+  // includeTokens), so the background watcher must watch them as well or a token
+  // arriving while the popup is closed would never light the badge. These hashes
+  // are public chain data, exactly like the address hashes — no key crosses the
+  // boundary.
   const tokenHashes = [
     ...new Set(
-      addresses
-        .filter((a) => a.used)
-        .flatMap((a) => tokenScriptHashesFor(a.key.address).map((t) => t.hash)),
+      watched.flatMap((address) => tokenScriptHashesFor(address).map((t) => t.hash)),
     ),
   ];
   return {

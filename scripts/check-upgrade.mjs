@@ -10,6 +10,7 @@
  *   • the popup asks for the passphrase rather than offering setup,
  *   • the 1.4.0 passphrase opens the wallet,
  *   • the recovery phrase it reveals is the one 1.4.0 showed,
+ *   • the receive address is the one 1.4.0 showed,
  *   • settings changed in 1.4.0 kept their values.
  *
  * 1.4.0 is built from the `v1.4.0` tag of this repository unless `--old <dir>`
@@ -24,7 +25,10 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import WebSocket from "ws";
 
-const DIST = resolve("dist");
+// `--dist <dir>` checks another build folder, as in check-csp.mjs.
+const DIST = resolve(
+  process.argv.includes("--dist") ? process.argv[process.argv.indexOf("--dist") + 1] : "dist",
+);
 const OLD_TAG = "v1.4.0";
 const DEBUG_PORT = 9343;
 const PASSPHRASE = "upgrade test passphrase";
@@ -219,10 +223,15 @@ try {
       saved = 'rxd.wallet.vault.v1' in (await chrome.storage.local.get('rxd.wallet.vault.v1'));
     }
     if (!saved) return { error: 'vault never persisted' };
+    // The address 1.4.0 hands out, from its Receive screen.
+    if (!(await until(() => /total balance/i.test(document.body.innerText), 300))) return { error: 'the old wallet never opened' };
+    btn('receive').click();
+    if (!(await until(() => document.querySelector('.address-box')))) return { error: 'no receive address in the old version' };
+    const address = document.querySelector('.address-box').textContent.trim();
     // As Settings in 1.4.0 stores them: lock immediately, and no USD value.
     await chrome.storage.local.set({ 'rxd.session.timeoutMs': '0', 'rxd.fiat.enabled': '0' });
     await chrome.storage.session.clear();
-    return { words };
+    return { words, address };
   })()`);
   check(`a wallet was created in ${oldVersion}`, Array.isArray(made?.words) && made.words.length === 12, made?.error ?? "");
   if (!made?.words) throw new Error("no wallet to update");
@@ -261,6 +270,11 @@ try {
   const kept = await session.evaluate(`(async () => {
     ${PAGE}
     const back = () => document.querySelector('button[aria-label="Back"]').click();
+    btn('receive').click();
+    await until(() => document.querySelector('.address-box'));
+    const address = (document.querySelector('.address-box') || {}).textContent || '';
+    back();
+    await until(() => document.querySelector('[data-tab=settings]'));
     document.querySelector('[data-tab=settings]').click();
     await until(() => document.querySelector('[data-page=security]'));
 
@@ -282,12 +296,17 @@ try {
     document.querySelector('[data-page=display]').click();
     await until(() => btn('usd value'));
     const usd = btn('usd value').textContent.trim();
-    return { stay, words, usd };
+    return { stay, words, usd, address: address.trim() };
   })()`);
   check(
     "the recovery phrase is the one 1.4.0 showed",
     Array.isArray(kept?.words) && kept.words.join(" ") === made.words.join(" "),
     `${kept?.words?.length ?? 0} words`,
+  );
+  check(
+    "the receive address is the one 1.4.0 showed",
+    /^1[1-9A-HJ-NP-Za-km-z]{25,34}$/.test(made.address ?? "") && kept?.address === made.address,
+    `${made.address} -> ${kept?.address}`,
   );
   check('"Stay unlocked: Immediately" was kept', kept?.stay === "Immediately", String(kept?.stay));
   check("the hidden USD value was kept", kept?.usd === "Show USD value", String(kept?.usd));

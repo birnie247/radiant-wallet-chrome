@@ -7,7 +7,7 @@ export type ThemeChoice = "system" | "dark" | "light";
 
 /**
  * The setting is in extension storage, which cannot be read before the first
- * paint. public/theme.js reads a copy of it from the popup's own localStorage,
+ * paint. public/startup.js reads a copy of it from the popup's own localStorage,
  * under the same key; applyTheme keeps that copy.
  */
 export const THEME_KEY = "rxd.display.theme";
@@ -38,7 +38,7 @@ export function resolveTheme(choice: ThemeChoice, systemPrefersLight: boolean): 
   return systemPrefersLight ? "light" : "dark";
 }
 
-/** Put the choice on the page and its theme colour, and keep the copy theme.js reads. */
+/** Put the choice on the page and its theme colour, and keep the copy startup.js reads. */
 export function applyTheme(choice: ThemeChoice): void {
   const root = document.documentElement;
   if (choice === "system") root.removeAttribute("data-theme");

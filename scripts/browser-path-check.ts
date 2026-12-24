@@ -834,6 +834,18 @@ for (const tier of FEE_TIERS) {
   );
   check("a write that chrome.storage refuses makes the record store's set reject", refused === "quota", refused || "resolved");
 
+  // The vault is written the same way: a wallet Chrome did not take must not
+  // look saved, here or after the popup is opened again.
+  const vaultLib = await import("../src/lib/vault");
+  const unsaved = await vaultLib
+    .saveVault("correct horse battery", { mnemonic: "test test test", network: "mainnet", server: "", label: "t", createdAt: 1 })
+    .then(
+      () => "",
+      (e: Error) => e.message,
+    );
+  check("a vault that chrome.storage refuses is not reported as saved", unsaved === "quota", unsaved || "resolved");
+  check("and no wallet is there afterwards", !vaultLib.hasVault());
+
   // A record is Chrome's before set resolves, so a popup closed right after the
   // broadcast has not lost it.
   store.clear();
@@ -2772,7 +2784,8 @@ if (process.argv.includes("--live")) {
   check("watch list covers used plus a lookahead", list.addresses.length === 4, String(list.addresses.length));
   check(
     "watch list holds scripthashes, not addresses-with-keys",
-    // 4 address hashes + the 2 zeroed-ref token hashes of the one used address.
+    // 4 address hashes + the 2 zeroed-ref token hashes of the one address they
+    // all are here.
     list.scripthashes.length === 6 &&
       list.scripthashes.every((s) => /^[0-9a-f]{64}$/i.test(s)),
   );
@@ -2786,9 +2799,11 @@ if (process.argv.includes("--live")) {
     !JSON.stringify(list).toLowerCase().includes("mnemonic"),
   );
 
-  // Incoming tokens are listed under the zeroed-ref hashes of the used addresses,
-  // and the popup watches those too (liveUpdates includeTokens).
+  // Incoming tokens are listed under the zeroed-ref hashes of the watched
+  // addresses, the next fresh ones included: a token is as likely as a payment to
+  // arrive there. The popup watches those too (liveUpdates includeTokens).
   const hashes = tokenScriptHashesFor(k0.address);
+  const fresh = tokenScriptHashesFor(wallet.deriveKey(1).address);
   const tokenList = watch.buildWatchList("wss://electrumx.example.org:50022", [
     { key: k0, used: true, change: 0 },
     { key: wallet.deriveKey(1), used: false, change: 0 },
@@ -2797,7 +2812,9 @@ if (process.argv.includes("--live")) {
     "background watch list carries the token hashes",
     tokenList.scripthashes.includes(hashes[0].hash) &&
       tokenList.scripthashes.includes(hashes[1].hash) &&
-      tokenList.scripthashes.length === tokenList.addresses.length + 2,
+      tokenList.scripthashes.includes(fresh[0].hash) &&
+      tokenList.scripthashes.includes(fresh[1].hash) &&
+      tokenList.scripthashes.length === tokenList.addresses.length * 3,
     `${tokenList.scripthashes.length} scripthashes`,
   );
 

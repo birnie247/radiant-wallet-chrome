@@ -18,6 +18,7 @@ import {
 import { encode as cborEncode } from "cbor-x";
 import { formatTokenUnits, parseTokenUnits } from "../src/lib/money";
 import {
+  GLYPH_CACHE_BUDGET,
   cacheMetadata,
   extractRevealPayload,
   fetchGlyphMetadata,
@@ -735,6 +736,22 @@ check("fee estimate returns null with no fee budget", (() => {
     "a reveal body that does not hash to its txid is refused",
     (await fetchGlyphMetadata(lying, `${c4.txid}:0`)) === null,
   );
+}
+
+// The extension keeps everything in one store of 10 MB, and a write Chrome
+// refuses is not an error the cache sees. So the cache keeps itself within a
+// budget: past it, every entry goes (each is one cheap re-fetch) before the new one.
+{
+  storage.__resetForTests();
+  const big = "x".repeat(400_000);
+  const refs = Array.from({ length: 12 }, (_, i) => `${i.toString(16).padStart(2, "0").repeat(32)}:0`);
+  for (const ref of refs) cacheMetadata(ref, { protocols: [2], name: big });
+  const held = storage
+    .keysWithPrefix("lumen.glyphMeta.v1.")
+    .reduce((sum, key) => sum + key.length + (storage.getItem(key)?.length ?? 0), 0);
+  check("the metadata cache keeps within its budget", held <= GLYPH_CACHE_BUDGET, `${held} of ${GLYPH_CACHE_BUDGET}`);
+  check("and the entry just cached is there", loadCachedMetadata(refs[11])?.name === big);
+  storage.__resetForTests();
 }
 
 // ----------------------------------------------------------------------- //

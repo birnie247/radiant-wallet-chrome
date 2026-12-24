@@ -307,7 +307,7 @@ eq("showing it stores nothing", kept(), []);
 
 // Extension only. storage.ts cannot be off, so Android's two "without storage"
 // checks have no counterpart. What can be off is the page's own localStorage,
-// where applyTheme keeps the copy that public/theme.js reads before the first paint.
+// where applyTheme keeps the copy that public/startup.js reads before the first paint.
 const onPage = new Map<string, string>();
 const copy = new Map<string, string>();
 Object.defineProperty(globalThis, "document", {
@@ -329,7 +329,7 @@ Object.defineProperty(globalThis, "localStorage", {
   },
 });
 applyTheme("light");
-eq("a chosen theme is put on the page, and copied for theme.js", [[...onPage], [...copy]], [[["data-theme", "light"]], [["rxd.display.theme", "light"]]]);
+eq("a chosen theme is put on the page, and copied for startup.js", [[...onPage], [...copy]], [[["data-theme", "light"]], [["rxd.display.theme", "light"]]]);
 applyTheme("system");
 eq("the phone's theme leaves neither", [[...onPage], [...copy]], [[], []]);
 Object.defineProperty(globalThis, "localStorage", {

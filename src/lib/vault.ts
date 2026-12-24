@@ -21,7 +21,7 @@
  * memory dumper. See README "Security model".
  */
 import type { NetworkName } from "@radiant-core/sdk";
-import { getItem, removeItem, setItem } from "./storage";
+import { getItem, removeItem, setItem, setItemDurably } from "./storage";
 
 const STORAGE_KEY = "rxd.wallet.vault.v1";
 
@@ -259,7 +259,8 @@ async function writeVault(
     // passphrase and a KDF upgrade all re-encrypt it.
     createdAt: readStored()?.createdAt ?? Date.now(),
   };
-  setItem(STORAGE_KEY, JSON.stringify(stored));
+  // Awaited: a vault Chrome did not take must not be reported as saved.
+  await setItemDurably(STORAGE_KEY, JSON.stringify(stored));
 }
 
 /**

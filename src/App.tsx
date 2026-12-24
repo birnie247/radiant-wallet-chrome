@@ -234,7 +234,7 @@ export default function App() {
     // The unlock already remembered follows the new choice at once: "Immediately"
     // must not leave one more popup open without a passphrase.
     const current = sessionRef.current;
-    if (current) void saveSession(current.secrets, ms);
+    if (current) void saveSession(current.secrets, ms).catch(() => undefined);
   }, []);
 
   /**
@@ -568,8 +568,9 @@ export default function App() {
       show(openTab("home"));
       // Remember the unlock so reopening the popup is not a passphrase prompt.
       // A time of 0 stores nothing. Only after a connect and a scan that worked,
-      // so a failed start leaves nothing behind.
-      await saveSession(secrets, loadUnlockTimeoutMs());
+      // so a failed start leaves nothing behind. It is a convenience: a wallet
+      // that cannot be remembered is still open.
+      await saveSession(secrets, loadUnlockTimeoutMs()).catch(() => undefined);
       void hydrateHistory(next);
       void hydratePrice();
       void hydrateTokens(next);
@@ -602,8 +603,10 @@ export default function App() {
     void (async () => {
       setHasExisting(hasVault());
       try {
-        const restored = await loadSession();
+        // With no wallet stored there is nothing a remembered unlock may open.
+        const restored = hasVault() ? await loadSession() : null;
         if (restored) await openWalletRef.current(restored);
+        else if (!hasVault()) await clearSession();
       } catch (e) {
         await clearSession();
         setStartError(`Could not reopen your wallet: ${(e as Error).message}`);
@@ -692,10 +695,11 @@ export default function App() {
         if (gen !== sessionGenRef.current) return;
         // The remembered unlock must carry the new coin type too, or reopening
         // the popup would open the old address set.
-        await saveSession(secrets, loadUnlockTimeoutMs());
+        // If it cannot be saved, the old one must not stay either.
+        await saveSession(secrets, loadUnlockTimeoutMs()).catch(() => clearSession().catch(() => undefined));
         if (gen !== sessionGenRef.current) {
           // Locked during that write: the lock's own clear may have come first.
-          await clearSession();
+          await clearSession().catch(() => undefined);
           return;
         }
         sessionGenRef.current++; // an older scan must not undo the switch
@@ -871,7 +875,7 @@ export default function App() {
     }
     // The remembered unlock goes too, or closing and reopening the popup would
     // undo the lock.
-    void clearSession();
+    void clearSession().catch(() => undefined);
     setSession(null);
     show(openTab("home"));
     setHasExisting(hasVault());
@@ -893,13 +897,15 @@ export default function App() {
     lock(); // an open wallet would go on writing its caches during the wait
     // The background stops watching a wallet that no longer exists.
     armWatcher(null, false);
-    await clearSession().catch(() => undefined);
     // Everything else the extension stored: preferences, server lists, the price
     // cache, the token cache, which shows what the wallet held, the watch list
-    // and the payment records.
-    await clearAll().catch(() => undefined);
+    // and the payment records. Asked for now, before any wait: the popup can
+    // close at any moment.
+    const cleared = clearAll().catch(() => undefined);
+    await clearSession().catch(() => undefined);
+    await cleared;
     try {
-      localStorage.removeItem(THEME_KEY); // the copy theme.js reads
+      localStorage.removeItem(THEME_KEY); // the copy startup.js reads
     } catch {
       /* ignore */
     }
@@ -919,7 +925,8 @@ export default function App() {
   }, []);
 
   if (!booted) {
-    return <Splash />;
+    // Reopening a remembered wallet can take as long as a server takes to answer.
+    return <Splash message={busy} />;
   }
 
   if (!session) {
@@ -1061,7 +1068,7 @@ function BusySheet({ message }: { message: string }) {
   );
 }
 
-function Splash() {
+function Splash({ message }: { message: string }) {
   return (
     <div className="app">
       <div className="splash">
@@ -1073,6 +1080,7 @@ function Splash() {
           </div>
         </div>
         <div className="spin" />
+        {message && <div style={{ color: "var(--text-dim)", fontSize: "var(--text-sm)" }}>{message}</div>}
       </div>
     </div>
   );

@@ -1441,14 +1441,3 @@ html {
 html::-webkit-scrollbar {
   display: none;
 }
-
-/* Where the startup watchdog (src/boot-guard.ts) renders when nothing mounted. */
-.boot-error {
-  margin: 0;
-  padding: 16px;
-  height: 100%;
-  overflow: auto;
-  font: 12px/1.5 ui-monospace, Consolas, monospace;
-  color: var(--danger);
-  white-space: pre-wrap;
-}

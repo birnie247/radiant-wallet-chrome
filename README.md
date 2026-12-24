@@ -70,7 +70,7 @@ forgets everything on reload.
 | QR scanner (Scan in the bottom bar and beside To) | **Not here** — the bar is Home, Tokens, Activity, Settings | A popup closes when Chrome asks for the camera, so the prompt can never be answered. A `radiant:` link can still be pasted into To |
 | Payment notifications through Google's push service | **Not here** — Settings has **Background updates** in that place | The offscreen watcher already lights the toolbar badge while Chrome is open, with no new permission and no third party. See [Background updates](#background-updates-offscreen-document) |
 | The record of a payment that may have gone out, in a native store | `chrome.storage.local`, and the payment waits for the write | A popup can close at any moment; see `src/lib/paymentRecordStore.ts` |
-| Theme applied before the first paint from `localStorage` | A copy of the theme in the popup's `localStorage`, read by `public/theme.js` | The setting itself is in `chrome.storage.local`, which cannot be read that early |
+| Theme applied before the first paint from `localStorage` | A copy of the theme in the popup's `localStorage`, read by `public/startup.js` | The setting itself is in `chrome.storage.local`, which cannot be read that early |
 | Android's Back button, vibration, system-bar colours | **Not here** | No browser equivalent. The line on Home still pulses when a payment arrives while the popup is open |
 
 Sending still requires the passphrase **every time**, and the secret that comes back
@@ -101,8 +101,10 @@ apart silently.
 ## Names
 
 - **Paying a name.** Typing a name ending `.rxd` in To asks `rxdexplorer.com` and
-  `radiantcore.org` which address it points to. Each sees the name and your IP
-  address, and nothing else. If both agree, the name is paid like an address. If
+  `radiantcore.org` which address it points to. Each sees the name, your IP
+  address and the extension's ID, which Chrome adds to every request an
+  extension makes; nothing about your wallet. If both agree, the name is paid
+  like an address. If
   only one answers, the wallet warns and asks you to confirm the address. If they
   disagree, it refuses. The address is always shown in full, and the name is
   looked up again when you press Review. This is a check against a second
@@ -143,8 +145,9 @@ metadata cache, which uses the extension's storage shim instead of
   passphrase, exactly like an RXD payment — the Android build's biometric option
   has no browser equivalent.
 - **Live updates**: the foreground subscribes to the token scripthashes too
-  (`includeTokens`), and the background watch list carries the same hashes, so
-  an incoming token lights the toolbar badge while the popup is closed.
+  (`includeTokens`), for the used addresses and the next fresh ones, and the
+  background watch list carries the same hashes, so an incoming token lights the
+  toolbar badge while the popup is closed.
 
 Token sends are proven on mainnet by the Android build's live harness; this
 extension shares that code and verifies the guards offline in `check:browser`
@@ -177,7 +180,12 @@ and `check:glyphs`, but has not yet made its own funded token send — start sma
   `wss:`, the two price services and the two name servers. `npm run check:csp`
   runs the built popup under exactly that policy.
 - **Delete wallet removes everything** the extension stored: the vault, the
-  remembered unlock, settings, caches, the watch list and payment records.
+  remembered unlock, settings, caches, the watch list and payment records. Only
+  the toolbar badge's own counter is written again, as 0, when the popup opens.
+- **A full store is not silent.** Chrome gives an extension 10 MB. The token
+  cache keeps itself within 4 MB of it, and the vault and the payment record are
+  written with the answer awaited, so a wallet Chrome did not store is not
+  reported as saved.
 
 **What is weaker than the Android build, stated plainly:** no hardware-backed key, no
 biometric, no screen-capture blocking, and the unlocked secret sits in
@@ -191,12 +199,14 @@ Three that cost real time, recorded so they aren't rediscovered:
 1. **The Radiant SDK bundles msgpackr, which generates codec functions with
    `new Function`.** MV3 forbids that. msgpackr detects the failure and degrades,
    but "it degrades" is an assumption — `npm run check:csp` serves the build under
-   an MV3 policy and creates a wallet through the UI to prove the crypto path works
-   with **zero** CSP violations.
+   the manifest's policy and generates a recovery phrase through the UI to prove
+   the crypto path works with **zero** CSP violations.
 2. **Vite injects an inline modulepreload polyfill**, which `script-src 'self'`
-   blocks. Hence `build.modulePreload.polyfill = false`, and the startup watchdog is
-   an external module (`src/boot-guard.ts`) in its own graph so it can still report
-   a bundle that fails to evaluate.
+   blocks. Hence `build.modulePreload.polyfill = false`. The startup watchdog is
+   a plain script of its own (`public/startup.js`), not part of the bundle, so it
+   can still report a bundle that fails to evaluate; a module would not do, as
+   Vite merges every module the page names into one bundle. The app disarms it
+   once it is up, so a later error never replaces the wallet with a report.
 3. **Chrome 137+ removed the `--load-extension` switch.** Automated unpacked loading
    now goes through the CDP `Extensions.loadUnpacked` command with
    `--enable-unsafe-extension-debugging`. The old flag silently loads nothing and
@@ -286,12 +296,11 @@ Two consequences worth knowing:
 ## Architecture
 
 ```
-popup.html              the theme script, then two module scripts: boot-guard, the app
+popup.html              startup.js, then the app
 offscreen.html          no UI; exists only to hold a WebSocket
 src/
   main.tsx              hydrates storage, then mounts React
   App.tsx               the session, navigation and everything screens share
-  boot-guard.ts         renders real errors instead of a blank popup
   background.ts         service worker: defaults, watcher lifecycle, badge
   offscreen.ts          background Electrum subscription (no keys, no SDK)
   lib/                  extension only:
@@ -323,7 +332,8 @@ src/
                         Tokens, TokenDetail, TokenSend, Settings and its pages
 public/
   manifest.json         MV3 manifest, with the Content-Security-Policy
-  theme.js              the chosen theme, before the first paint
+  startup.js            the chosen theme before the first paint, and a report
+                        instead of a blank popup when the start fails
   icons/                generated by `npm run icons`
 scripts/
   browser-path-check.ts crypto, signing, history, session, price, live updates
@@ -378,7 +388,7 @@ npm run check:names       # recipients, .rxd names, the wallet's own names
 npm run check:glyphs      # token helpers
 npm run check:ui          # colours and icons
 npm run check:csp         # the built bundle under the manifest's policy
-npm run check:extension   # installs in Chrome, creates a wallet, locks, deletes
+npm run check:extension   # installs in Chrome, creates a wallet, reopens, deletes
 npm run check:flows       # the built popup driven through its flows, simulated servers
 npm run check             # all of the above, in order
 npm run check:upgrade     # a wallet made in 1.4.0 opens in this build (needs the network)

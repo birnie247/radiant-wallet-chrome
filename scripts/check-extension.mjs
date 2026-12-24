@@ -20,7 +20,10 @@ import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import WebSocket from "ws";
 
-const DIST = resolve("dist");
+// `--dist <dir>` checks another build folder, as in check-csp.mjs.
+const DIST = resolve(
+  process.argv.includes("--dist") ? process.argv[process.argv.indexOf("--dist") + 1] : "dist",
+);
 const DEBUG_PORT = 9341;
 const PASSPHRASE = "extension test passphrase";
 
@@ -459,7 +462,17 @@ check(
 await evaluate(`(async () => {
   await chrome.storage.local.set({ 'rxd.display.theme': 'dark' });
   localStorage.setItem('rxd.display.theme', 'dark');
+  // Something for the delete to remove: step 8 left the session storage empty.
+  await chrome.storage.session.set({ 'rxd.session.unlocked': {
+    secrets: { mnemonic: ${JSON.stringify(phrase)}, network: 'mainnet', server: '', label: 'Lumen', createdAt: Date.now() },
+    expiresAt: Date.now() + 5 * 60_000,
+  } });
 })()`);
+// The theme copy as the next page finds it, before the app has run: the app
+// itself would remove a copy that no longer has a setting behind it.
+await session.send("Page.addScriptToEvaluateOnNewDocument", {
+  source: "window.__themeCopyAtStart = localStorage.getItem('rxd.display.theme');",
+});
 await evaluate(`(async () => {
   ${TYPE}
   btn('forgot passphrase').click();
@@ -476,7 +489,7 @@ check("deleting the wallet returns to setup", /create a new wallet/i.test(afterD
 const left = await evaluate(`(async () => ({
   local: Object.keys(await chrome.storage.local.get(null)).filter((k) => k !== 'rxd.watch.unseen'),
   session: Object.keys(await chrome.storage.session.get(null)),
-  theme: localStorage.getItem('rxd.display.theme'),
+  theme: window.__themeCopyAtStart,
   watching: await chrome.offscreen.hasDocument(),
 }))()`);
 check("nothing is left in chrome.storage.local", left.local.length === 0, left.local.join(", "));

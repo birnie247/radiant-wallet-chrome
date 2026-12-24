@@ -68,8 +68,7 @@ that are shared are pinned to Android's versions.
 | Background | push through Google | the offscreen watcher, the toolbar badge and the public watch list, unchanged |
 | Opening links | native plugin | `chrome.tabs`, host allow-list |
 | Payment record | native plugin, on disk before the call returns | `chrome.storage.local`; the write is awaited before the broadcast |
-| Start-up errors | `startup.js` | `boot-guard.ts` |
-| Theme before first paint | `startup.js` reads `localStorage` | a small external script reads a copy of the theme kept in the popup's `localStorage`; the setting itself is in `chrome.storage.local` |
+| Start-up errors and the theme before first paint | `startup.js` reads `localStorage` | the same `startup.js`; it reads a copy of the theme kept in the popup's `localStorage`, the setting itself being in `chrome.storage.local` |
 
 Phone-only modules are removed, and the places that call them are cut out of
 the screens, as at 1.4.0: fingerprint (Unlock, Security, the review's
@@ -93,7 +92,8 @@ sheets register with it and nothing presses Back.
   generation counter) and also drops the remembered unlock.
 - **Remembered unlock.** It holds the same secrets as before, now including a
   BIP39 passphrase and account where the wallet has them. A coin-type switch
-  or a passphrase change saves it again.
+  saves it again. A passphrase change need not: the remembered secrets do not
+  hold the vault's passphrase.
 - **Wrong-passphrase wait.** Its counter is stored like every other setting, so
   closing the popup does not reset it.
 - **Delete wallet.** Removes everything in `chrome.storage.local`, the

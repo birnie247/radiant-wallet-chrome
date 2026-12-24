@@ -102,8 +102,18 @@ export function removeItem(key: string): void {
  * popup closes the next moment (see paymentRecordStore.ts).
  */
 export async function setItemDurably(key: string, value: string): Promise<void> {
+  const before = mirror.get(key);
   mirror.set(key, value);
-  await area?.set({ [key]: value });
+  try {
+    await area?.set({ [key]: value });
+  } catch (e) {
+    // Chrome does not have it, so this popup must not go on as if it did.
+    if (mirror.get(key) === value) {
+      if (before === undefined) mirror.delete(key);
+      else mirror.set(key, before);
+    }
+    throw e;
+  }
 }
 
 /** Like `removeItem`, resolving once chrome.storage has removed the key. */
@@ -138,6 +148,15 @@ export function __resetForTests(): void {
   mirror.clear();
   area = null;
   hydration = null;
+}
+
+/** The size of what the keys starting with `prefix` hold, in characters. */
+export function sizeWithPrefix(prefix: string): number {
+  let size = 0;
+  for (const [key, value] of mirror) {
+    if (key.startsWith(prefix)) size += key.length + value.length;
+  }
+  return size;
 }
 
 /** True when running inside a real extension (as opposed to tests or `npm run dev`). */

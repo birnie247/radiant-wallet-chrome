@@ -49,7 +49,7 @@ import {
   type Utxo,
 } from "@radiant-core/sdk";
 import { verifyTxid } from "./spv";
-import { getItem, keysWithPrefix, removeItem, setItem } from "./storage";
+import { getItem, keysWithPrefix, removeItem, setItem, sizeWithPrefix } from "./storage";
 import { decode as cborDecode } from "cbor-x";
 import {
   broadcastSigned,
@@ -418,6 +418,14 @@ export function payloadToMetadata(
 
 const CACHE_PREFIX = "lumen.glyphMeta.v1.";
 
+/**
+ * The most the cache may hold, in characters. The extension keeps everything in
+ * one store of 10 MB, the vault and the payment record included, and a write
+ * that Chrome refuses is not an error this code sees. An entry can be 400,000
+ * characters (an icon), and anyone can send a wallet tokens.
+ */
+export const GLYPH_CACHE_BUDGET = 4_000_000;
+
 function cacheKey(refDisplay: string): string {
   return CACHE_PREFIX + refDisplay.toLowerCase();
 }
@@ -442,25 +450,18 @@ export function loadCachedMetadata(refDisplay: string): GlyphMetadata | null {
 
 export function cacheMetadata(refDisplay: string, meta: GlyphMetadata): void {
   if (!isCacheable(meta)) return;
-  // An entry that cannot be serialised is skipped: the quota path below wipes
-  // every entry, and it used to run for this too.
+  // An entry that cannot be serialised is skipped.
   let json: string;
   try {
     json = JSON.stringify(meta);
   } catch {
     return;
   }
-  try {
-    setItem(cacheKey(refDisplay), json);
-  } catch {
-    // Quota: drop every glyph entry (cheap re-fetch) and retry once.
-    try {
-      for (const k of keysWithPrefix(CACHE_PREFIX)) removeItem(k);
-      setItem(cacheKey(refDisplay), json);
-    } catch {
-      /* give up silently — metadata is cosmetic */
-    }
+  // Past the budget: drop every glyph entry (cheap re-fetch) before this one.
+  if (sizeWithPrefix(CACHE_PREFIX) + json.length > GLYPH_CACHE_BUDGET) {
+    for (const k of keysWithPrefix(CACHE_PREFIX)) removeItem(k);
   }
+  setItem(cacheKey(refDisplay), json);
 }
 
 /**
