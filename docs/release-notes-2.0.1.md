@@ -116,6 +116,25 @@ Your wallet stays: same storage, same passphrase, same recovery phrase.
   from CoinGecko, with CoinPaprika as fallback, unless you hide it.
 - No new permission. The extension still has `storage` and `offscreen` only.
 
+## Tested, and not tested
+
+- **Tested by automated checks:** the type check; 715 module checks; the built
+  popup under the manifest's policy; the extension loaded in a real Chrome
+  (setup, reopening, the wrong-passphrase wait, deleting the wallet); and 1,006
+  app flow checks against simulated servers, which is the Android app's suite
+  without the scenarios for phone-only features.
+- **Tested, updating:** a wallet made in extension 1.4.0, then this build loaded
+  over it from the same folder. The same passphrase opened it, with the same
+  recovery phrase and receive address, and the settings changed in 1.4.0 were
+  kept.
+- **Tested by hand,** on a development page against the live servers, with the
+  public BIP39 test phrase: the balance, the chain check, Activity, Tokens, Send
+  up to the review, a `.rxd` name lookup, every page of Settings and both
+  themes. Nothing was sent.
+- **Not tested:** a real payment or token transfer from this build; the popup
+  opened from the toolbar in an ordinary Chrome window; a wallet that holds a
+  `.rxd` name.
+
 ## Install
 
 1. Download and extract the zip below.
