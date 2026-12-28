@@ -2931,7 +2931,7 @@ async function explorerLinkFailureIsShown() {
   await ui(`click("View on explorer")`);
   await sleep(300);
   const opened = await evaluate(`__fx.tabs`);
-  check("View on explorer opens the payment in a new tab, on the explorer", q(opened) === q([`https://radiantexplorer.com/tx/${await lostTxid()}`]), q(opened));
+  check("View on explorer opens the payment in a new tab, on the explorer", q(opened) === q([`https://rxdexplorer.com/tx/${await lostTxid()}`]), q(opened));
   await evaluate(`__fx.failOpenUrl = true; true`);
   await ui(`click("View on explorer")`);
   await sleep(300);
