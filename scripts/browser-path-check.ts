@@ -2217,7 +2217,7 @@ if (process.argv.includes("--live")) {
 {
   const ex = await import("../src/lib/explorer");
   const txid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-  const expected = `https://radiantexplorer.com/tx/${txid}`;
+  const expected = `https://rxdexplorer.com/tx/${txid}`;
 
   check("builds a /tx/ link", ex.explorerTxUrl(txid) === expected, ex.explorerTxUrl(txid) ?? "null");
   check(
@@ -2239,14 +2239,14 @@ if (process.argv.includes("--live")) {
   check(
     "a link on any other host is refused",
     !ex.isAllowedExplorerUrl(`https://example.org/tx/${txid}`) &&
-      !ex.isAllowedExplorerUrl(`https://radiantexplorer.com.example.org/tx/${txid}`) &&
-      !ex.isAllowedExplorerUrl(`https://radiantexplorer.com@example.org/tx/${txid}`),
+      !ex.isAllowedExplorerUrl(`https://rxdexplorer.com.example.org/tx/${txid}`) &&
+      !ex.isAllowedExplorerUrl(`https://rxdexplorer.com@example.org/tx/${txid}`),
   );
   check(
     "anything but https is refused",
-    !ex.isAllowedExplorerUrl(`http://radiantexplorer.com/tx/${txid}`) &&
+    !ex.isAllowedExplorerUrl(`http://rxdexplorer.com/tx/${txid}`) &&
       !ex.isAllowedExplorerUrl("javascript:alert(1)") &&
-      !ex.isAllowedExplorerUrl("radiantexplorer.com") &&
+      !ex.isAllowedExplorerUrl("rxdexplorer.com") &&
       !ex.isAllowedExplorerUrl(""),
   );
   const { openExternalUrl } = await import("../src/lib/openTab");

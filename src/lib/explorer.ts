@@ -1,13 +1,14 @@
 /**
  * Block explorer links for a transaction.
  *
- * `radiantexplorer.com` is the explorer that actually answered when this was
- * written: `explorer.radiantblockchain.org` (Photonic's default) times out, and
- * `explorer.radiantcore.org` / `rxd.radiantexplorer.com` do not resolve. The
- * `/tx/<txid>` path was verified to return 200 while `/transaction/` and `/txs/`
- * return 404.
+ * `rxdexplorer.com` is the default, and links use its `/tx/<txid>` path.
+ * `radiantexplorer.com` was the default before and stays on the allowlist
+ * below.
+ *
+ * The host here must be in `ALLOWED_EXPLORER_HOSTS`, or openTab.ts refuses to
+ * open the link.
  */
-export const EXPLORER_TX_BASE = "https://radiantexplorer.com/tx/";
+export const EXPLORER_TX_BASE = "https://rxdexplorer.com/tx/";
 
 /** Radiant transaction ids are 64 hex characters. */
 export function isTxid(value: string): boolean {
@@ -35,6 +36,9 @@ export function explorerTxUrl(txid: string): string | null {
  * reaches a link.
  */
 export const ALLOWED_EXPLORER_HOSTS: readonly string[] = [
+  // The default explorer (EXPLORER_TX_BASE above).
+  "rxdexplorer.com",
+  "www.rxdexplorer.com",
   "radiantexplorer.com",
   "www.radiantexplorer.com",
 ];
